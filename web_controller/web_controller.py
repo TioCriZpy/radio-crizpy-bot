@@ -959,27 +959,124 @@ class WebController(commands.Cog):
         ).strip()
         return cleaned
 
+    @staticmethod
+    def _strip_leading_vocatives(text: str) -> str:
+        """Remove leading Venezuelan vocatives/interjections while keeping original casing."""
+        cleaned = (text or "").strip()
+        pattern = (
+            r"^(?:co[nñ]o|verga|maric[oa]|mamag[uü]evo|mamahuevo|huev[oó]n|g[uü]ev[oó]n|"
+            r"we[oó]n|cham[oa]|(?:mi\s+)?pana|compa|bro|mano|hermano|vale|no\s+joda|nojoda|"
+            r"oye|ey|epa|mira|a\s+ver|por\s+favor|porfa)\b[,.:;!\s-]*"
+        )
+        while True:
+            nxt = re.sub(pattern, "", cleaned, flags=re.IGNORECASE).strip()
+            if nxt == cleaned:
+                break
+            cleaned = nxt
+        return cleaned
+
+    @staticmethod
+    def _strip_venezuelan_filler(norm: str) -> str:
+        """Strip non-semantic Venezuelan profanity/filler phrases from normalized text."""
+        cleaned = norm
+        filler_patterns = (
+            r"\b(?:de|pa|para)\s+(?:esta|esa)\s+(?:mierda|vaina|verga|porqueria|basura)\b",
+            r"\b(?:pal|pa\s+el|para\s+el)\s+(?:carajo|cono)\b",
+            r"\b(?:pa\s+la|para\s+la)\s+(?:mierda|verga|chingada)\b",
+            r"\b(?:la)\s+(?:vaina|mierda)\s+(?:esa|esta)\b",
+            r"\b(?:esta|esa)\s+(?:vaina|mierda|verga|porqueria|basura)\b",
+            r"\b(?:un\s+momentico|un\s+momento|un\s+pelo|un\s+poquito|dos\s+rayitas)\b",
+            r"\b(?:ahora\s+mismo|ahorita|de\s+una|no\s+joda|nojoda|mi\s+pana)\b",
+            r"\b(?:cono|verga|marico|marica|mamaguevo|mamahuevo|huevon|guevon|weon|"
+            r"chamo|chama|pana|compa|bro|mano|hermano|vale|burda|pues|pajuo)\b",
+        )
+        for pat in filler_patterns:
+            cleaned = re.sub(pat, " ", cleaned)
+        return re.sub(r"\s+", " ", cleaned).strip()
+
     def _parse_voice_intent_local(self, raw_text: str) -> dict | None:
         text = self._strip_wake_prefix(raw_text)
+        text = self._strip_leading_vocatives(text)
         if not text:
             return None
-        norm = self._strip_accents(text).lower().strip(" .,!?;:¡¿\"'")
-        norm = re.sub(r"[,\s]+(?:por favor|porfa)$", "", norm).strip()
 
-        if re.search(r"\b(limpia|limpiar|vacia|vaciar|borra|borrar)\b.*\bcola\b", norm):
+        norm = self._strip_accents(text).lower().strip(" .,!?;:¡¿\"'")
+        norm = re.sub(
+            r"[,\s]+(?:por\s+favor|porfa|pues|vale|chamo|chama|pana|maric[oa]|verga|cono|no\s+joda|nojoda|hermano|bro|mano)$",
+            "",
+            norm,
+        ).strip()
+        clean = self._strip_venezuelan_filler(norm)
+
+        # 1. Explicit queue/control intents before generic play matching
+        if re.search(r"\b(limpia|limpiar|vacia|vaciar|borra|borrar|bota|quita)\b.*\bcola\b", norm):
             return {"action": "clear_queue"}
-        if re.search(r"\b(desconecta|desconectate|salte|sal del canal)\b", norm):
-            return {"action": "disconnect"}
-        if re.match(r"^(para|parar|deten|detener|stop|callate)( la musica| todo| esto)?$", norm):
-            return {"action": "stop"}
-        if re.match(r"^(?:(?:pon|ponlo|ponla|dale|haz|mete)\s+(?:en\s+)?)?(pausa|pausar|pause|pausalo|pausala)(?: la musica| la cancion| el tema| esto| el bot)?$", norm):
-            return {"action": "pause", "force": True}
-        if re.match(r"^(?:(?:dale|pon)\s+)?(reanuda|reanudar|continua|continuar|resume|sigue|despausa|despausar|play|quita la pausa|quitar pausa)(?: la musica| la cancion| el tema| esto)?$", norm):
-            return {"action": "pause", "force": False}
-        if re.match(r"^(salta|saltar|siguiente|next|pasa|otra|cambia)( esta| cancion| tema| la cancion)?$", norm):
-            return {"action": "skip"}
-        if re.match(r"^(anterior|reinicia|reiniciar|desde el principio|atras|devuelve|devolver)$", norm):
-            return {"action": "prev"}
+
+        # Check explicit play commands that might contain words like "vete", "fuera", "para", "dale"
+        is_explicit_play = bool(
+            re.match(
+                r"^(?:reproduce|busca(?:me)?|toca|agrega|mete|suena|quiero\s+escuchar|queue)\s+\S+",
+                norm,
+            )
+            or (
+                re.match(r"^pon(?:me)?\s+\S+", norm)
+                and not re.match(
+                    r"^pon(?:me|lo|la)?\s+(?:en\s+)?(?:pausa|play|aleatorio|shuffle|repetir|repeticion|bucle|loop|volumen|la\s+proxima|siguiente|mas\s+(?:duro|alto|bajo|pasito|recio)|a\s+\d|al\s+\d)",
+                    norm,
+                )
+            )
+        )
+
+        if not is_explicit_play:
+            # Resume before disconnect so "arranca la musica" stays resume while bare "arranca" disconnects
+            if re.match(
+                r"^(?:arranca|echale|dale)\s+(?:la\s+musica|el\s+tema|la\s+cancion|eso)$",
+                norm,
+            ) or re.match(
+                r"^(?:(?:dale|pon)\s+)?(reanuda|reanudar|continua|continuar|resume|sigue|despausa|despausar|play|quita la pausa|quitar pausa)(?: la musica| la cancion| el tema| esto)?$",
+                clean,
+            ) or clean in ("dale", "dale play", "echale"):
+                return {"action": "pause", "force": False}
+
+            # Disconnect (including Venezuelan slang)
+            if re.search(
+                r"\b(desconecta|desconectate|desconectarse|salte|sal\s+del\s+canal|sal\s+de\s+(?:aqui|aca)|"
+                r"fuera(?:\s+de\s+(?:aqui|aca))?|vete|largate|abrete|abrite|pirate|pierdete|"
+                r"rajate|borrate|sacate|desaparecete|chao\s+bot|hasta\s+luego\s+bot)\b",
+                clean,
+            ) or re.match(r"^arranca(?:\s+de\s+(?:aqui|aca))?$", clean):
+                return {"action": "disconnect"}
+
+            # Skip (check "quita/cambia esa vaina/mierda" before generic stop)
+            if re.match(
+                r"^(?:quita|cambia|pasa|salta|saltate|saltala|saltalo)\s+(?:esta|esa)\s+(?:vaina|mierda|cancion|tema)$",
+                norm,
+            ) or re.match(
+                r"^(?:quita\s+(?:esto|eso)|esa\s+no|esta\s+no|otra\s+vaina|echale\s+la\s+proxima|pon\s+la\s+proxima)$",
+                clean,
+            ) or re.match(
+                r"^(salta|saltar|saltate|saltala|saltalo|siguiente|next|pasa|pasala|pasalo|otra|cambia|cambiala|cambialo|proxima)(?: esta| cancion| tema| la cancion)?$",
+                clean,
+            ):
+                return {"action": "skip"}
+
+            # Pause (check "para un momentico" before generic stop; include "pauza" Whisper typo)
+            if re.match(r"^para(?:te)?\s+un\s+moment(?:ico|o)$", norm) or re.match(
+                r"^(?:(?:pon|ponlo|ponla|dale|haz|mete)\s+(?:en\s+)?)?(pausa|pauza|pausar|pause|pausalo|pausala|aguanta|esperate|frena)(?: la musica| la cancion| el tema| esto| el bot)?$",
+                clean,
+            ):
+                return {"action": "pause", "force": True}
+
+            # Stop
+            if re.match(
+                r"^(?:apaga\s+(?:eso|la\s+musica)|quita\s+la\s+musica|para\s+(?:esa|esta)\s+(?:vaina|mierda)|ya\s+basta|callate\s+la\s+jeta)$",
+                norm,
+            ) or re.match(r"^(para|parar|deten|detener|stop|callate|apaga)( la musica| todo| esto)?$", clean):
+                return {"action": "stop"}
+
+            # Previous / restart
+            if re.match(r"^(anterior|reinicia|reiniciar|desde el principio|atras|devuelve|devolver)$", clean):
+                return {"action": "prev"}
 
         if re.search(r"\b(aleatorio|shuffle|mezcla)\b", norm):
             target = None
@@ -997,25 +1094,34 @@ class WebController(commands.Cog):
                 target = False
             return {"action": "repeat", "target_state": target}
 
-        if re.match(r"^(mute|silencia|silencio|calla)( el bot)?$", norm):
+        if re.match(r"^(mute|silencia|silencio|calla|callalo)( el bot)?$", clean):
             return {"action": "volume", "value": 0}
 
-        m_vol_num = re.search(r"(?:volumen|sonido|audio).*?\b(\d{1,3})\b|\b(?:ponlo|subelo|bajalo|pon|sube|baja)\s+(?:a|al)\s+(\d{1,3})\b", norm)
+        vol_norm = norm
+        word_nums = {
+            "cero": "0", "cinco": "5", "diez": "10", "quince": "15", "veinte": "20",
+            "veinticinco": "25", "treinta": "30", "cuarenta": "40", "cincuenta": "50",
+            "sesenta": "60", "setenta": "70", "ochenta": "80", "noventa": "90", "cien": "100",
+        }
+        for w, d in word_nums.items():
+            vol_norm = re.sub(rf"\b{w}\b", d, vol_norm)
+
+        m_vol_num = re.search(r"(?:volumen|sonido|audio).*?\b(\d{1,3})\b|\b(?:ponlo|subelo|bajalo|pon|sube|baja)\s+(?:a|al)\s+(\d{1,3})\b", vol_norm)
         if m_vol_num:
             val = int(m_vol_num.group(1) or m_vol_num.group(2))
             return {"action": "volume", "value": max(0, min(150, val))}
 
-        if re.search(r"\b(sube|subele|aumenta|mas duro|mas alto|arriba)\b", norm) and (
-            "volumen" in norm or "musica" in norm or "sonido" in norm or len(norm.split()) <= 3
+        if re.search(r"\b(sube|subele|aumenta|mas duro|mas alto|mas recio|arriba|dale volumen|ponle mas duro)\b", clean) and (
+            "volumen" in clean or "musica" in clean or "sonido" in clean or len(clean.split()) <= 4
         ):
             return {"action": "volume_delta", "value": 15}
-        if re.search(r"\b(baja|bajale|disminuye|mas bajo|mas pasito|abajo)\b", norm) and (
-            "volumen" in norm or "musica" in norm or "sonido" in norm or len(norm.split()) <= 3
+        if re.search(r"\b(baja|bajale|disminuye|mas bajo|mas pasito|abajo)\b", clean) and (
+            "volumen" in clean or "musica" in clean or "sonido" in clean or len(clean.split()) <= 4
         ):
             return {"action": "volume_delta", "value": -15}
 
         m_play = re.match(
-            r"^(?:por\s+favor\s+)?(?:pon(?:me)?|reproduce|busca(?:me)?|toca|agrega|mete|suena|quiero\s+escuchar|play|queue)\s+(.+)$",
+            r"^(?:pon(?:me)?|reproduce|busca(?:me)?|toca|agrega|mete|suena|quiero\s+escuchar|play|queue)\s+(.+)$",
             text,
             flags=re.IGNORECASE,
         )
@@ -1054,7 +1160,7 @@ class WebController(commands.Cog):
         form.add_field("language", "es")
         form.add_field(
             "prompt",
-            "Ok CriZpy, Radio CriZpy, pon, reproduce, salta, siguiente, pausa, pause, reanuda, para, detén, volumen, sube, baja, aleatorio, repite, limpia la cola.",
+            "Ok CriZpy, Radio CriZpy, pon, reproduce, salta, sáltate, pásala, siguiente, pausa, pause, aguanta, reanuda, dale, para, detén, fuera de aquí, salte, lárgate, ábrete, pírate, vete, vaina, volumen, sube, súbele, baja, bájale, aleatorio, repite, limpia la cola.",
         )
         form.add_field("response_format", "json")
         form.add_field("temperature", "0")
@@ -1081,9 +1187,21 @@ class WebController(commands.Cog):
 
         sys_prompt = (
             "Eres el parser de comandos de Radio CriZpy (bot de musica en Discord). "
-            "Convierte la frase del usuario a JSON estricto con campos: "
+            "El usuario habla espanol venezolano informal, jerga y groserias (ej. coño, verga, vaina, mierda, chamo, marico); "
+            "ignora los insultos/relleno y extrae la intencion real. "
+            "Convierte la frase a JSON estricto con campos: "
             "action (uno de: play, pause, resume, skip, prev, stop, volume, volume_delta, shuffle, repeat, clear_queue, disconnect, unknown), "
             "query (string para play), value (entero para volume 0-150 o volume_delta), play_next (boolean), target_state (boolean o null para shuffle/repeat). "
+            "Ejemplos: "
+            "'salte de esta mierda' -> {\"action\":\"disconnect\"}, "
+            "'fuera de aqui' -> {\"action\":\"disconnect\"}, "
+            "'vete pal carajo' -> {\"action\":\"disconnect\"}, "
+            "'pasala / quita esa vaina' -> {\"action\":\"skip\"}, "
+            "'para esa vaina / apaga eso' -> {\"action\":\"stop\"}, "
+            "'aguanta un momentico' -> {\"action\":\"pause\"}, "
+            "'dale play / arranca la musica' -> {\"action\":\"resume\"}, "
+            "'bajale dos rayitas' -> {\"action\":\"volume_delta\",\"value\":-15}, "
+            "'ponle mas duro' -> {\"action\":\"volume_delta\",\"value\":15}. "
             "Responde SOLO JSON valido."
         )
         payload = {
@@ -1337,11 +1455,11 @@ class WebController(commands.Cog):
         await player.stop()
         await player.disconnect()
         await self._clear_now_playing_buttons(guild_id)
-        prefix = "🎙️ " if via_voice else ""
-        await self._send_discord_msg(
-            f"{prefix}**{username}** desconectó a {self.bot.user.mention} del canal de voz desde CriZpy Media Player.",
-            guild_id,
-        )
+        if via_voice:
+            msg = f"🌐 🎙️ Fino, me abro. **{username}** desconectó a {self.bot.user.mention} desde CriZpy Media Player."
+        else:
+            msg = f"**{username}** desconectó a {self.bot.user.mention} del canal de voz desde CriZpy Media Player."
+        await self._send_discord_msg(msg, guild_id)
         asyncio.create_task(self._broadcast_state(player))
         return {"disconnected": True}
 
@@ -2168,8 +2286,10 @@ class WebController(commands.Cog):
                 label = "Aleatorio" if action == "shuffle" else "Repetir"
                 return {"ok": True, "transcript": transcript, "action": action, "message": f"{icon} {label}: {'ON' if res[action] else 'OFF'}"}
             if action == "disconnect":
-                await self._exec_disconnect(player, guild_id, username, via_voice=True)
-                return {"ok": True, "transcript": transcript, "action": "disconnect", "message": "🔌 Bot desconectado"}
+                res = await self._exec_disconnect(player, guild_id, username, via_voice=True)
+                if res.get("not_in_voice"):
+                    return {"ok": True, "transcript": transcript, "action": "disconnect", "message": "🔌 Ya estaba desconectado"}
+                return {"ok": True, "transcript": transcript, "action": "disconnect", "message": "🔌 Fino, me abro"}
 
             return {"ok": False, "transcript": transcript, "action": "unknown", "message": f"No entendí: \"{transcript}\""}
 
