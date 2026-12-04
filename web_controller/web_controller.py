@@ -405,7 +405,20 @@ class WebController(commands.Cog):
             return LoadResult(data)
         return None
 
-    async def _verify_user_in_bot_channel(self, token: str, guild_id: int, voice_ch, player):
+    async def _member_privilege(self, guild, user) -> tuple[bool, bool]:
+        """Return (is_super_admin, is_privileged) for a user/member in a guild."""
+        is_super_admin = await self.bot.is_owner(user)
+        member = guild.get_member(user.id) if guild else None
+        is_owner = False
+        has_priority = False
+        if member:
+            is_owner = (member.id == guild.owner_id)
+            priority_role_id = await self.config.guild(guild).priority_role_id()
+            if priority_role_id:
+                has_priority = any(r.id == priority_role_id for r in member.roles)
+        return is_super_admin, (is_super_admin or is_owner or has_priority)
+
+    async def _verify_user_in_bot_channel(self, token: str, guild_id: int, voice_ch, player, require_same_channel: bool = True):
         if not guild_id:
             raise HTTPException(403, "No estás conectado al servidor.")
             
@@ -413,22 +426,11 @@ class WebController(commands.Cog):
         if not user:
             raise HTTPException(403, "Sesión inválida.")
 
-        # Super Admin Bypass (RedBot Owner)
-        is_super_admin = await self.bot.is_owner(user)
-        
         guild = self.bot.get_guild(guild_id)
         member = guild.get_member(user.id) if guild else None
-        
-        # Determine privileges
-        has_priority = False
-        is_owner = False
-        if member:
-            is_owner = (member.id == guild.owner_id)
-            priority_role_id = await self.config.guild(guild).priority_role_id()
-            if priority_role_id:
-                has_priority = any(r.id == priority_role_id for r in member.roles)
 
-        is_privileged = is_super_admin or is_owner or has_priority
+        # Super Admin Bypass (RedBot Owner) + owner/priority role
+        is_super_admin, is_privileged = await self._member_privilege(guild, user)
         
         # Enforce Mandatory Role
         if not is_privileged:
@@ -442,6 +444,8 @@ class WebController(commands.Cog):
                             
         # Voice Channel restrictions
         # Super Admins can control the bot without being in the same channel (if it's already playing)
+        if not require_same_channel:
+            return
         if not is_super_admin:
             if player and player.channel:
                 if not voice_ch:
@@ -1006,6 +1010,8 @@ class WebController(commands.Cog):
             "",
             norm,
         ).strip()
+        # Normalize Whisper variants of "pa'ca" (pa'ca, pa’ aca, pa aca, para aca, paca)
+        norm = re.sub(r"\b(?:pa['’]?\s*a?ca|para\s+aca)\b", "paca", norm)
         clean = self._strip_venezuelan_filler(norm)
 
         # 1. Explicit queue/control intents before generic play matching
@@ -1028,6 +1034,21 @@ class WebController(commands.Cog):
         )
 
         if not is_explicit_play:
+            # Join / move to the requester's voice channel (normal + Venezuelan slang)
+            join_loc = (
+                r"(?:\s+(?:paca|aqui|aca|para\s+aqui|conmigo|"
+                r"(?:a|en|pa)\s+(?:la|mi)\s+(?:llamada|canal)|(?:al|en\s+el|a\s+mi|pal)\s+canal)(?:\s+de\s+voz)?)"
+            )
+            if re.match(
+                r"^(?:unete|entra|conectate|sumate|acompaname|ven|vente|veni|venite|caite|caete|arrimate|"
+                r"aterriza|aparecete|llegate|metete|montate|conecta\s+el\s+bot|entra\s+el\s+bot)" + join_loc + r"?$",
+                clean,
+            ) or re.match(
+                r"^(?:echate|ladeate|pasate|pegate|mandate|mosca)" + join_loc + r"$",
+                clean,
+            ):
+                return {"action": "join"}
+
             # Resume before disconnect so "arranca la musica" stays resume while bare "arranca" disconnects
             if re.match(
                 r"^(?:arranca|echale|dale)\s+(?:la\s+musica|el\s+tema|la\s+cancion|eso)$",
@@ -1160,7 +1181,7 @@ class WebController(commands.Cog):
         form.add_field("language", "es")
         form.add_field(
             "prompt",
-            "Ok CriZpy, Radio CriZpy, pon, reproduce, salta, sáltate, pásala, siguiente, pausa, pause, aguanta, reanuda, dale, para, detén, fuera de aquí, salte, lárgate, ábrete, pírate, vete, vaina, volumen, sube, súbele, baja, bájale, aleatorio, repite, limpia la cola.",
+            "Ok CriZpy, Radio CriZpy, pon, reproduce, salta, sáltate, pásala, siguiente, pausa, pause, aguanta, reanuda, dale, para, detén, únete, vente pa'cá, cáete, métete en la llamada, conéctate, arrímate, fuera de aquí, salte, lárgate, ábrete, pírate, vete, vaina, volumen, sube, súbele, baja, bájale, aleatorio, repite, limpia la cola.",
         )
         form.add_field("response_format", "json")
         form.add_field("temperature", "0")
@@ -1190,9 +1211,13 @@ class WebController(commands.Cog):
             "El usuario habla espanol venezolano informal, jerga y groserias (ej. coño, verga, vaina, mierda, chamo, marico); "
             "ignora los insultos/relleno y extrae la intencion real. "
             "Convierte la frase a JSON estricto con campos: "
-            "action (uno de: play, pause, resume, skip, prev, stop, volume, volume_delta, shuffle, repeat, clear_queue, disconnect, unknown), "
+            "action (uno de: play, pause, resume, skip, prev, stop, volume, volume_delta, shuffle, repeat, clear_queue, join, disconnect, unknown), "
             "query (string para play), value (entero para volume 0-150 o volume_delta), play_next (boolean), target_state (boolean o null para shuffle/repeat). "
             "Ejemplos: "
+            "'vente pa aca' -> {\"action\":\"join\"}, "
+            "'metete en la llamada' -> {\"action\":\"join\"}, "
+            "'caite al canal' -> {\"action\":\"join\"}, "
+            "'unete a mi canal' -> {\"action\":\"join\"}, "
             "'salte de esta mierda' -> {\"action\":\"disconnect\"}, "
             "'fuera de aqui' -> {\"action\":\"disconnect\"}, "
             "'vete pal carajo' -> {\"action\":\"disconnect\"}, "
@@ -1447,6 +1472,47 @@ class WebController(commands.Cog):
         asyncio.create_task(self._broadcast_state(player))
         asyncio.create_task(self._refresh_now_playing_embed(guild_id))
         return {flag: new_val}
+
+    async def _exec_join(self, player, guild_id: int, voice_ch, token: str, username: str, via_voice: bool = False):
+        """Join/move the bot to the requester's voice channel without starting playback."""
+        if not voice_ch:
+            return {"joined": False, "reason": "user_not_in_voice"}
+
+        if player and player.channel is not None:
+            if player.channel.id == voice_ch.id:
+                return {"joined": False, "reason": "already_here"}
+
+            guild = self.bot.get_guild(guild_id)
+            requester = await self._get_discord_user(token)
+            req_super, req_priv = await self._member_privilege(guild, requester) if requester else (False, False)
+            humans = [m for m in player.channel.members if not m.bot]
+
+            if humans and not req_super:
+                # Anti-robo: no se lo quitas a alguien con owner/rol prioridad
+                for m in humans:
+                    _, m_priv = await self._member_privilege(guild, m)
+                    if m_priv:
+                        return {"joined": False, "reason": "protected", "channel": player.channel.name, "holder": m.display_name}
+                if not req_priv:
+                    return {"joined": False, "reason": "busy", "channel": player.channel.name}
+
+            await player.move_to(voice_ch)
+            await asyncio.sleep(0.3)
+            moved = True
+        else:
+            player = await self._ensure_voice(guild_id, voice_ch)
+            moved = False
+
+        tag = "🌐 🎙️" if via_voice else "🌐"
+        verb = "se trajo" if moved else "llamó"
+        await self._send_discord_msg(
+            f"{tag} **{username}** {verb} a {self.bot.user.mention} a su canal de voz desde CriZpy Media Player.",
+            guild_id,
+            delete_after=15.0,
+            source="web",
+        )
+        asyncio.create_task(self._broadcast_state(player))
+        return {"joined": True, "moved": moved}
 
     async def _exec_disconnect(self, player, guild_id: int, username: str, via_voice: bool = False):
         if not player or player.channel is None:
@@ -2206,7 +2272,8 @@ class WebController(commands.Cog):
             await self._verify_key(x_api_key)
             guild_id, voice_ch = self._get_target_guild_and_channel(x_session_token)
             player = self._player(guild_id) if guild_id else None
-            await self._verify_user_in_bot_channel(x_session_token, guild_id, voice_ch, player)
+            # Same-channel check is deferred until after intent parsing so "vente pa'ca" works from another channel
+            await self._verify_user_in_bot_channel(x_session_token, guild_id, voice_ch, player, require_same_channel=False)
 
             groq_key = await self._get_groq_key()
             if not groq_key:
@@ -2233,6 +2300,25 @@ class WebController(commands.Cog):
 
             action = (intent.get("action") or "unknown").lower()
             username = self._get_user_name(x_session_token, guild_id)
+
+            if action == "join":
+                res = await self._exec_join(player, guild_id, voice_ch, x_session_token, username, via_voice=True)
+                reason = res.get("reason")
+                if res.get("joined"):
+                    msg = "🚚 Me mudé pa' tu canal" if res.get("moved") else "🔊 Llegué, mi pana"
+                elif reason == "already_here":
+                    msg = "👍 Ya estoy aquí contigo"
+                elif reason == "user_not_in_voice":
+                    msg = "❌ Métete en un canal de voz primero, chamo"
+                elif reason == "protected":
+                    msg = f"⛔ Estoy con {res.get('holder')} en \"{res.get('channel')}\" (prioridad), no me puedo ir"
+                else:
+                    msg = f"⛔ Estoy en \"{res.get('channel')}\" con gente, no me puedo ir"
+                return {"ok": bool(res.get("joined") or reason == "already_here"), "transcript": transcript, "action": "join", "message": msg, "result": res}
+
+            # Every other action keeps the original same-channel restriction
+            if action != "unknown":
+                await self._verify_user_in_bot_channel(x_session_token, guild_id, voice_ch, player)
 
             if action == "play" and intent.get("query"):
                 res = await self._exec_play(
