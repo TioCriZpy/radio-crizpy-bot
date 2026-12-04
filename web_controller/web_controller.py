@@ -1021,13 +1021,13 @@ class WebController(commands.Cog):
         # Check explicit play commands that might contain words like "vete", "fuera", "para", "dale"
         is_explicit_play = bool(
             re.match(
-                r"^(?:reproduce|busca(?:me)?|toca|agrega|mete|suena|quiero\s+escuchar|queue)\s+\S+",
+                r"^(?:reproduce|busca(?:me)?|toca|agrega|mete|suena|quiero\s+escuchar|queue)[,.:;\s]+\S+",
                 norm,
             )
             or (
-                re.match(r"^pon(?:me)?\s+\S+", norm)
+                re.match(r"^pon(?:me|l[oa][,.:;\s]+de)?[,.:;\s]+\S+", norm)
                 and not re.match(
-                    r"^pon(?:me|lo|la)?\s+(?:en\s+)?(?:pausa|play|aleatorio|shuffle|repetir|repeticion|bucle|loop|volumen|la\s+proxima|siguiente|mas\s+(?:duro|alto|bajo|pasito|recio)|a\s+\d|al\s+\d)",
+                    r"^pon(?:me|lo|la)?[,.:;\s]+(?:en\s+)?(?:pausa|play|aleatorio|shuffle|repetir|repeticion|bucle|loop|volumen|la\s+proxima|siguiente|mas\s+(?:duro|alto|bajo|pasito|recio)|a\s+\d|al\s+\d)",
                     norm,
                 )
             )
@@ -1036,7 +1036,7 @@ class WebController(commands.Cog):
         if not is_explicit_play:
             # Join / move to the requester's voice channel (normal + Venezuelan slang)
             join_loc = (
-                r"(?:\s+(?:paca|aqui|aca|para\s+aqui|conmigo|"
+                r"(?:\s+(?:paca|aqui|aca|ahi|para\s+aqui|conmigo|"
                 r"(?:a|en|pa)\s+(?:la|mi)\s+(?:llamada|canal)|(?:al|en\s+el|a\s+mi|pal)\s+canal)(?:\s+de\s+voz)?)"
             )
             if re.match(
@@ -1142,13 +1142,18 @@ class WebController(commands.Cog):
             return {"action": "volume_delta", "value": -15}
 
         m_play = re.match(
-            r"^(?:pon(?:me)?|reproduce|busca(?:me)?|toca|agrega|mete|suena|quiero\s+escuchar|play|queue)\s+(.+)$",
+            r"^(?:pon(?:me|l[oa][,.:;\s]+de)?|reproduce|busca(?:me)?|toca|agrega|mete|suena|quiero\s+escuchar|play|queue)[,.:;\s]+(.+)$",
             text,
             flags=re.IGNORECASE,
         )
         if m_play:
             q = m_play.group(1).strip()
-            q = re.sub(r"^(?:la\s+canci[oó]n\s+(?:de\s+)?|el\s+tema\s+(?:de\s+)?|algo\s+de\s+)", "", q, flags=re.IGNORECASE).strip()
+            q = re.sub(
+                r"^(?:la\s+canci[oó]n\s+(?:de\s+)?|el\s+tema\s+(?:de\s+)?|el\s+v[ií]deo\s+(?:de\s+)?|algo\s+de\s+)[,.:;\s]*",
+                "",
+                q,
+                flags=re.IGNORECASE,
+            ).strip()
             play_next = False
             if re.match(r"^(?:siguiente|de\s+siguiente)\s+", q, flags=re.IGNORECASE):
                 play_next = True
@@ -1156,7 +1161,7 @@ class WebController(commands.Cog):
             elif re.search(r"\s+(?:siguiente|despu[eé]s\s+de\s+esta)$", q, flags=re.IGNORECASE):
                 play_next = True
                 q = re.sub(r"\s+(?:siguiente|despu[eé]s\s+de\s+esta)$", "", q, flags=re.IGNORECASE).strip()
-            q = re.sub(r"[,\s]+(?:por\s+favor|porfa)[.!?]*$", "", q, flags=re.IGNORECASE).strip(" .!?")
+            q = re.sub(r"[,\s]+(?:por\s+favor|porfa)[.!?]*$", "", q, flags=re.IGNORECASE).strip(" .,!?")
             if q:
                 return {"action": "play", "query": q, "play_next": play_next}
 
@@ -1250,6 +1255,7 @@ class WebController(commands.Cog):
                     headers=headers,
                 ) as resp:
                     if resp.status != 200:
+                        log.warning("Groq intent LLM HTTP %s: %s", resp.status, (await resp.text())[:200])
                         return {"action": "unknown"}
                     data = await resp.json()
                     content = data["choices"][0]["message"]["content"]
