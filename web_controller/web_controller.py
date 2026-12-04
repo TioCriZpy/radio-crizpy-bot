@@ -1059,8 +1059,8 @@ class WebController(commands.Cog):
             ) or clean in ("dale", "dale play", "echale"):
                 return {"action": "pause", "force": False}
 
-            # Disconnect (including Venezuelan slang)
-            if re.search(
+            # Disconnect (including Venezuelan slang and "se fue la luz" anywhere in phrase)
+            if re.search(r"\bse\s+fue\s+la\s+luz\b", norm) or re.search(
                 r"\b(desconecta|desconectate|desconectarse|salte|sal\s+del\s+canal|sal\s+de\s+(?:aqui|aca)|"
                 r"fuera(?:\s+de\s+(?:aqui|aca))?|vete|largate|abrete|abrite|pirate|pierdete|"
                 r"rajate|borrate|sacate|desaparecete|chao\s+bot|hasta\s+luego\s+bot)\b",
@@ -1181,7 +1181,7 @@ class WebController(commands.Cog):
         form.add_field("language", "es")
         form.add_field(
             "prompt",
-            "Ok CriZpy, Radio CriZpy, pon, reproduce, salta, sáltate, pásala, siguiente, pausa, pause, aguanta, reanuda, dale, para, detén, únete, vente pa'cá, cáete, métete en la llamada, conéctate, arrímate, fuera de aquí, salte, lárgate, ábrete, pírate, vete, vaina, volumen, sube, súbele, baja, bájale, aleatorio, repite, limpia la cola.",
+            "Ok CriZpy, Radio CriZpy, pon, reproduce, salta, sáltate, pásala, siguiente, pausa, pause, aguanta, reanuda, dale, para, detén, únete, vente pa'cá, cáete, métete en la llamada, conéctate, arrímate, se fue la luz, fuera de aquí, salte, lárgate, ábrete, pírate, vete, vaina, volumen, sube, súbele, baja, bájale, aleatorio, repite, limpia la cola.",
         )
         form.add_field("response_format", "json")
         form.add_field("temperature", "0")
@@ -1219,6 +1219,7 @@ class WebController(commands.Cog):
             "'caite al canal' -> {\"action\":\"join\"}, "
             "'unete a mi canal' -> {\"action\":\"join\"}, "
             "'salte de esta mierda' -> {\"action\":\"disconnect\"}, "
+            "'se fue la luz' -> {\"action\":\"disconnect\"}, "
             "'fuera de aqui' -> {\"action\":\"disconnect\"}, "
             "'vete pal carajo' -> {\"action\":\"disconnect\"}, "
             "'pasala / quita esa vaina' -> {\"action\":\"skip\"}, "
