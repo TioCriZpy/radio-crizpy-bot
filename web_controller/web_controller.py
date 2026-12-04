@@ -1236,9 +1236,10 @@ class WebController(commands.Cog):
             "Responde SOLO JSON valido."
         )
         payload = {
-            "model": "llama-3.1-8b-instant",
+            "model": "openai/gpt-oss-20b",
             "temperature": 0,
-            "max_tokens": 120,
+            "max_completion_tokens": 300,
+            "reasoning_effort": "low",
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": sys_prompt},
