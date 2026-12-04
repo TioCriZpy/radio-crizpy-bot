@@ -12,6 +12,7 @@ from fastapi import (
     Depends,
     HTTPException,
     Header,
+    Request,
     WebSocket,
     WebSocketDisconnect,
 )
@@ -36,6 +37,7 @@ class PlayRequest(BaseModel):
 
 class VolumeRequest(BaseModel):
     volume: int
+    silent: bool = False
 
 class SeekRequest(BaseModel):
     position: int  # in seconds
@@ -298,6 +300,7 @@ class WebController(commands.Cog):
         self.config = Config.get_conf(self, identifier=87102024, force_registration=True)
         self.config.register_global(
             api_key="change-this-api-key",
+            groq_api_key="",
             port=8710,
             client_id="",
             client_secret="",
@@ -347,6 +350,10 @@ class WebController(commands.Cog):
         expected = await self.config.api_key()
         if x_api_key != expected:
             raise HTTPException(status_code=403, detail="Invalid API Key")
+
+    async def _get_groq_key(self) -> str:
+        key = await self.config.groq_api_key()
+        return (key or os.environ.get("GROQ_API_KEY", "")).strip()
 
     # â”€â”€ Player helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
@@ -931,6 +938,413 @@ class WebController(commands.Cog):
         except Exception as e:
             log.error(f"Error in lavalink event handler: {e}")
 
+    # -- Voice & Shared Action Helpers --
+
+    @staticmethod
+    def _strip_accents(text: str) -> str:
+        import unicodedata
+        return "".join(
+            c for c in unicodedata.normalize("NFKD", text or "")
+            if not unicodedata.combining(c)
+        )
+
+    @staticmethod
+    def _strip_wake_prefix(text: str) -> str:
+        cleaned = (text or "").strip()
+        cleaned = re.sub(
+            r"^(?:(?:ok|okay|hey|oye|hola)\s+)?(?:crizpy|crispy|crispi|krizpy|crespy)\b[,.:;!\s-]*",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        ).strip()
+        return cleaned
+
+    def _parse_voice_intent_local(self, raw_text: str) -> dict | None:
+        text = self._strip_wake_prefix(raw_text)
+        if not text:
+            return None
+        norm = self._strip_accents(text).lower().strip(" .,!?;:¡¿\"'")
+        norm = re.sub(r"[,\s]+(?:por favor|porfa)$", "", norm).strip()
+
+        if re.search(r"\b(limpia|limpiar|vacia|vaciar|borra|borrar)\b.*\bcola\b", norm):
+            return {"action": "clear_queue"}
+        if re.search(r"\b(desconecta|desconectate|salte|sal del canal)\b", norm):
+            return {"action": "disconnect"}
+        if re.match(r"^(para|parar|deten|detener|stop|callate)( la musica| todo| esto)?$", norm):
+            return {"action": "stop"}
+        if re.match(r"^(?:(?:pon|ponlo|ponla|dale|haz|mete)\s+(?:en\s+)?)?(pausa|pausar|pause|pausalo|pausala)(?: la musica| la cancion| el tema| esto| el bot)?$", norm):
+            return {"action": "pause", "force": True}
+        if re.match(r"^(?:(?:dale|pon)\s+)?(reanuda|reanudar|continua|continuar|resume|sigue|despausa|despausar|play|quita la pausa|quitar pausa)(?: la musica| la cancion| el tema| esto)?$", norm):
+            return {"action": "pause", "force": False}
+        if re.match(r"^(salta|saltar|siguiente|next|pasa|otra|cambia)( esta| cancion| tema| la cancion)?$", norm):
+            return {"action": "skip"}
+        if re.match(r"^(anterior|reinicia|reiniciar|desde el principio|atras|devuelve|devolver)$", norm):
+            return {"action": "prev"}
+
+        if re.search(r"\b(aleatorio|shuffle|mezcla)\b", norm):
+            target = None
+            if re.search(r"\b(activa|activar|pon|poner|prende|prender|on|si)\b", norm):
+                target = True
+            elif re.search(r"\b(desactiva|desactivar|quita|quitar|apaga|apagar|off|no)\b", norm):
+                target = False
+            return {"action": "shuffle", "target_state": target}
+
+        if re.search(r"\b(repeticion|repetir|repeat|bucle|loop)\b", norm):
+            target = None
+            if re.search(r"\b(activa|activar|pon|poner|prende|prender|on|si)\b", norm):
+                target = True
+            elif re.search(r"\b(desactiva|desactivar|quita|quitar|apaga|apagar|off|no)\b", norm):
+                target = False
+            return {"action": "repeat", "target_state": target}
+
+        if re.match(r"^(mute|silencia|silencio|calla)( el bot)?$", norm):
+            return {"action": "volume", "value": 0}
+
+        m_vol_num = re.search(r"(?:volumen|sonido|audio).*?\b(\d{1,3})\b|\b(?:ponlo|subelo|bajalo|pon|sube|baja)\s+(?:a|al)\s+(\d{1,3})\b", norm)
+        if m_vol_num:
+            val = int(m_vol_num.group(1) or m_vol_num.group(2))
+            return {"action": "volume", "value": max(0, min(150, val))}
+
+        if re.search(r"\b(sube|subele|aumenta|mas duro|mas alto|arriba)\b", norm) and (
+            "volumen" in norm or "musica" in norm or "sonido" in norm or len(norm.split()) <= 3
+        ):
+            return {"action": "volume_delta", "value": 15}
+        if re.search(r"\b(baja|bajale|disminuye|mas bajo|mas pasito|abajo)\b", norm) and (
+            "volumen" in norm or "musica" in norm or "sonido" in norm or len(norm.split()) <= 3
+        ):
+            return {"action": "volume_delta", "value": -15}
+
+        m_play = re.match(
+            r"^(?:por\s+favor\s+)?(?:pon(?:me)?|reproduce|busca(?:me)?|toca|agrega|mete|suena|quiero\s+escuchar|play|queue)\s+(.+)$",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if m_play:
+            q = m_play.group(1).strip()
+            q = re.sub(r"^(?:la\s+canci[oó]n\s+(?:de\s+)?|el\s+tema\s+(?:de\s+)?|algo\s+de\s+)", "", q, flags=re.IGNORECASE).strip()
+            play_next = False
+            if re.match(r"^(?:siguiente|de\s+siguiente)\s+", q, flags=re.IGNORECASE):
+                play_next = True
+                q = re.sub(r"^(?:siguiente|de\s+siguiente)\s+", "", q, flags=re.IGNORECASE).strip()
+            elif re.search(r"\s+(?:siguiente|despu[eé]s\s+de\s+esta)$", q, flags=re.IGNORECASE):
+                play_next = True
+                q = re.sub(r"\s+(?:siguiente|despu[eé]s\s+de\s+esta)$", "", q, flags=re.IGNORECASE).strip()
+            q = re.sub(r"[,\s]+(?:por\s+favor|porfa)[.!?]*$", "", q, flags=re.IGNORECASE).strip(" .!?")
+            if q:
+                return {"action": "play", "query": q, "play_next": play_next}
+
+        return None
+
+    async def _transcribe_groq(self, groq_key: str, audio_bytes: bytes, content_type: str) -> str:
+        ct = (content_type or "audio/webm").split(";")[0].strip().lower()
+        ext_map = {
+            "audio/ogg": "ogg",
+            "audio/mp4": "mp4",
+            "audio/m4a": "m4a",
+            "audio/wav": "wav",
+            "audio/x-wav": "wav",
+            "audio/mpeg": "mp3",
+            "audio/webm": "webm",
+        }
+        ext = ext_map.get(ct, "webm")
+
+        form = aiohttp.FormData()
+        form.add_field("file", audio_bytes, filename=f"command.{ext}", content_type=ct or "audio/webm")
+        form.add_field("model", "whisper-large-v3-turbo")
+        form.add_field("language", "es")
+        form.add_field(
+            "prompt",
+            "Ok CriZpy, Radio CriZpy, pon, reproduce, salta, siguiente, pausa, pause, reanuda, para, detén, volumen, sube, baja, aleatorio, repite, limpia la cola.",
+        )
+        form.add_field("response_format", "json")
+        form.add_field("temperature", "0")
+
+        headers = {"Authorization": f"Bearer {groq_key}"}
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(
+                "https://api.groq.com/openai/v1/audio/transcriptions",
+                data=form,
+                headers=headers,
+            ) as resp:
+                if resp.status != 200:
+                    err_txt = await resp.text()
+                    log.error("Groq Whisper error %s: %s", resp.status, err_txt[:300])
+                    raise HTTPException(502, "Error transcribiendo voz en Groq")
+                data = await resp.json()
+                return (data.get("text") or "").strip()
+
+    async def _parse_voice_intent_llm(self, groq_key: str, raw_text: str) -> dict:
+        text = self._strip_wake_prefix(raw_text)
+        if not text:
+            return {"action": "unknown"}
+
+        sys_prompt = (
+            "Eres el parser de comandos de Radio CriZpy (bot de musica en Discord). "
+            "Convierte la frase del usuario a JSON estricto con campos: "
+            "action (uno de: play, pause, resume, skip, prev, stop, volume, volume_delta, shuffle, repeat, clear_queue, disconnect, unknown), "
+            "query (string para play), value (entero para volume 0-150 o volume_delta), play_next (boolean), target_state (boolean o null para shuffle/repeat). "
+            "Responde SOLO JSON valido."
+        )
+        payload = {
+            "model": "llama-3.1-8b-instant",
+            "temperature": 0,
+            "max_tokens": 120,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": text},
+            ],
+        }
+        headers = {"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"}
+        timeout = aiohttp.ClientTimeout(total=10)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    json=payload,
+                    headers=headers,
+                ) as resp:
+                    if resp.status != 200:
+                        return {"action": "unknown"}
+                    data = await resp.json()
+                    content = data["choices"][0]["message"]["content"]
+                    parsed = json.loads(content)
+                    if isinstance(parsed, dict) and parsed.get("action"):
+                        return parsed
+        except Exception as e:
+            log.warning("Groq intent LLM fallback error: %s", e)
+        return {"action": "unknown"}
+
+    async def _exec_clear_queue(self, player, guild_id: int, username: str, via_voice: bool = False):
+        count = len(player.queue)
+        player.queue.clear()
+        tag = "🌐 🎙️" if via_voice else "🌐 🧹"
+        if count > 0:
+            await self._send_discord_msg(
+                f"{tag} **{username}** limpió la cola de espera ({count} canciones) desde CriZpy Media Player.",
+                guild_id,
+                delete_after=15.0,
+                source="web",
+            )
+        asyncio.create_task(self._broadcast_queue(player))
+        asyncio.create_task(self._refresh_now_playing_embed(guild_id))
+        return {"cleared": count}
+
+    async def _exec_play(
+        self,
+        guild_id: int,
+        voice_ch,
+        x_session_token: str | None,
+        query: str,
+        index: int | None = None,
+        play_next: bool = False,
+        via_voice: bool = False,
+    ):
+        player = await self._ensure_voice(guild_id, voice_ch)
+        clean_q = (query or "").strip()
+        if clean_q.startswith("http"):
+            result = await player.load_tracks(clean_q)
+        else:
+            result = await player.search_yt(clean_q)
+
+        tracks = result.tracks if hasattr(result, "tracks") else result
+        if not tracks:
+            raise HTTPException(404, "No se encontraron canciones")
+
+        requester_id = (
+            int(self.sessions[x_session_token]["id"])
+            if x_session_token and x_session_token in self.sessions
+            else self.bot.user.id
+        )
+        username = self._get_user_name(x_session_token, guild_id)
+        is_pl = bool(clean_q.startswith("http") and getattr(result, "is_playlist", False) and len(tracks) > 1)
+        voice_prefix = "🎙️ " if via_voice else ""
+
+        if is_pl:
+            pl_info = getattr(result, "playlist_info", None)
+            pl_name = getattr(pl_info, "name", None) or "Playlist de YouTube"
+            batch = list(tracks[:150])
+            if play_next and player.current:
+                for idx, t in enumerate(batch):
+                    t.requester = requester_id
+                    player.queue.insert(idx, t)
+            else:
+                for t in batch:
+                    player.add(requester_id, t)
+            if not player.current:
+                await player.play()
+            await self._send_discord_msg(
+                f"🌐 {voice_prefix}▶️ **{username}** agregó la playlist de YouTube **{pl_name}** ({len(batch)} canciones) a la cola desde CriZpy Media Player.",
+                guild_id,
+                source="web",
+            )
+            asyncio.create_task(self._broadcast_queue(player))
+            asyncio.create_task(self._refresh_now_playing_embed(guild_id))
+            return {
+                "queued": _track_dict(batch[0]),
+                "queued_count": len(batch),
+                "is_playlist": True,
+                "playlist_name": pl_name,
+                "position_in_queue": len(player.queue),
+            }
+
+        track = tracks[0]
+        dur_str = _fmt_ms(track.length)
+        was_playing = bool(player.current)
+        if play_next and was_playing:
+            track.requester = requester_id
+            player.queue.insert(0, track)
+            pos = 1
+            msg_text = f"🌐 {voice_prefix}⏭️ **{username}** puso para sonar siguiente: **{track.title}** (`{dur_str}`)"
+        elif index is not None and was_playing and 0 <= index < len(player.queue):
+            track.requester = requester_id
+            player.queue.insert(index, track)
+            pos = index + 1
+            msg_text = f"🌐 {voice_prefix}▶️ **{username}** agregó a la cola (#{pos}): **{track.title}** (`{dur_str}`)"
+        else:
+            player.add(requester_id, track)
+            pos = len(player.queue)
+            pos_tag = f" • Posición #{pos}" if was_playing and pos > 0 else ""
+            msg_text = f"🌐 {voice_prefix}▶️ **{username}** agregó a la cola: **{track.title}** (`{dur_str}`){pos_tag}"
+
+        if not player.current:
+            await player.play()
+
+        await self._send_discord_msg(msg_text, guild_id, source="web")
+        asyncio.create_task(self._broadcast_queue(player))
+        if was_playing:
+            asyncio.create_task(self._refresh_now_playing_embed(guild_id))
+
+        return {
+            "queued": _track_dict(track),
+            "position_in_queue": pos,
+            "played_next": bool(play_next and was_playing),
+        }
+
+    async def _exec_pause(self, player, guild_id: int, username: str, force: bool | None = None, via_voice: bool = False):
+        if not player or not player.current:
+            raise HTTPException(400, "Nothing is playing")
+        target = (not player.paused) if force is None else bool(force)
+        if player.paused != target:
+            await player.pause(target)
+        status = "pausó" if player.paused else "reanudó"
+        prefix = "🌐 🎙️" if via_voice else "🌐"
+        await self._send_discord_msg(
+            f"{prefix} **{username}** {status} la música desde CriZpy Media Player.",
+            guild_id,
+            delete_after=15.0,
+            source="web",
+        )
+        asyncio.create_task(self._broadcast_state(player))
+        asyncio.create_task(self._refresh_now_playing_embed(guild_id))
+        return {"paused": player.paused}
+
+    async def _exec_skip(self, player, guild_id: int, username: str, via_voice: bool = False):
+        if not player or not player.current:
+            raise HTTPException(400, "Nothing is playing")
+        skipped_title = player.current.title
+        await player.skip()
+        prefix = "🌐 🎙️" if via_voice else "🌐"
+        asyncio.create_task(self._send_discord_msg(
+            f"{prefix} ⏭️ **{username}** saltó **{skipped_title}** desde CriZpy Media Player.",
+            guild_id,
+            delete_after=15.0,
+            source="web",
+        ))
+        return {"skipped": True, "skipped_title": skipped_title}
+
+    async def _exec_prev(self, player, guild_id: int, username: str, via_voice: bool = False):
+        if not player or not player.current:
+            raise HTTPException(400, "Nothing is playing")
+        await player.seek(0)
+        prefix = "🌐 🎙️" if via_voice else "🌐"
+        await self._send_discord_msg(
+            f"{prefix} ⏮️ **{username}** reinició la canción actual desde CriZpy Media Player.",
+            guild_id,
+            delete_after=15.0,
+            source="web",
+        )
+        return {"rewound": True}
+
+    async def _exec_stop(self, player, guild_id: int, username: str, via_voice: bool = False):
+        if not player:
+            raise HTTPException(400, "No player")
+        player.queue.clear()
+        await player.stop()
+        await self._clear_now_playing_buttons(guild_id)
+        prefix = "🌐 🎙️" if via_voice else "🌐"
+        await self._send_discord_msg(
+            f"{prefix} ⏹️ **{username}** detuvo la reproducción y limpió la cola desde CriZpy Media Player.",
+            guild_id,
+            delete_after=15.0,
+            source="web",
+        )
+        asyncio.create_task(self._broadcast_state(player))
+        asyncio.create_task(self._broadcast_queue(player))
+        return {"stopped": True}
+
+    async def _exec_volume(self, player, guild_id: int, username: str, target_vol: int, silent: bool = False, via_voice: bool = False):
+        if not player:
+            raise HTTPException(400, "No player")
+        vol = max(0, min(150, int(target_vol)))
+        await player.set_volume(vol)
+
+        guild = self.bot.get_guild(guild_id)
+        audio_cog = self.bot.get_cog("Audio")
+        if audio_cog and guild:
+            try:
+                await audio_cog.config.guild(guild).volume.set(vol)
+            except Exception as e:
+                log.error(f"Failed to sync volume with Audio cog: {e}")
+
+        if not silent:
+            prefix = "🌐 🎙️" if via_voice else "🌐"
+            self._schedule_debounced_notice(
+                guild_id,
+                "volume",
+                0.5 if via_voice else 2.0,
+                f"{prefix} 🔊 **{username}** ajustó el volumen a **{vol}%** desde CriZpy Media Player.",
+                source="web",
+            )
+        asyncio.create_task(self._broadcast_state(player))
+        asyncio.create_task(self._refresh_now_playing_embed(guild_id))
+        return {"volume": vol}
+
+    async def _exec_audio_flag(self, player, guild_id: int, username: str, flag: str, target_state: bool | None = None, via_voice: bool = False):
+        if not player:
+            raise HTTPException(400, "No player")
+        audio_cog = self.bot.get_cog("Audio")
+        cfg_attr = getattr(audio_cog.config.guild(player.guild), flag)
+        current = await cfg_attr()
+        new_val = (not current) if target_state is None else bool(target_state)
+        await cfg_attr.set(new_val)
+        status = "activó" if new_val else "desactivó"
+        prefix = "🌐 🎙️" if via_voice else "🌐"
+        if flag == "repeat":
+            msg = f"{prefix} 🔁 **{username}** {status} la repetición desde CriZpy Media Player."
+        else:
+            msg = f"{prefix} 🔀 **{username}** {status} el modo aleatorio desde CriZpy Media Player."
+        await self._send_discord_msg(msg, guild_id, delete_after=15.0, source="web")
+        asyncio.create_task(self._broadcast_state(player))
+        asyncio.create_task(self._refresh_now_playing_embed(guild_id))
+        return {flag: new_val}
+
+    async def _exec_disconnect(self, player, guild_id: int, username: str, via_voice: bool = False):
+        if not player or player.channel is None:
+            return {"disconnected": False, "not_in_voice": True}
+        player.queue.clear()
+        await player.stop()
+        await player.disconnect()
+        await self._clear_now_playing_buttons(guild_id)
+        prefix = "🎙️ " if via_voice else ""
+        await self._send_discord_msg(
+            f"{prefix}**{username}** desconectó a {self.bot.user.mention} del canal de voz desde CriZpy Media Player.",
+            guild_id,
+        )
+        asyncio.create_task(self._broadcast_state(player))
+        return {"disconnected": True}
+
     # â”€â”€ Route setup â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     def _setup_routes(self):
@@ -1455,105 +1869,24 @@ class WebController(commands.Cog):
             await self._verify_user_in_bot_channel(x_session_token, guild_id, voice_ch, player)
             if not player:
                 raise HTTPException(400, "No player")
-            count = len(player.queue)
-            player.queue.clear()
             username = self._get_user_name(x_session_token, guild_id)
-            if count > 0:
-                await self._send_discord_msg(
-                    f"🌐 🧹 **{username}** limpió la cola de espera ({count} canciones) desde CriZpy Media Player.",
-                    guild_id,
-                    delete_after=15.0,
-                    source="web",
-                )
-            asyncio.create_task(self._broadcast_queue(player))
-            asyncio.create_task(self._refresh_now_playing_embed(guild_id))
-            return {"cleared": count}
+            return await self._exec_clear_queue(player, guild_id, username)
 
-        # â”€â”€ Play â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # -- Play --
         @app.post("/api/play")
         async def play(req: PlayRequest, x_api_key: str = Header(...), x_session_token: str = Header(None)):
             await self._verify_key(x_api_key)
             guild_id, voice_ch = self._get_target_guild_and_channel(x_session_token)
             player = self._player(guild_id)
             await self._verify_user_in_bot_channel(x_session_token, guild_id, voice_ch, player)
-            
-            player = await self._ensure_voice(guild_id, voice_ch)
-
-            # Determine if it's a URL or search query
-            query = (req.query or "").strip()
-            if query.startswith("http"):
-                result = await player.load_tracks(query)
-            else:
-                result = await player.search_yt(query)
-
-            tracks = result.tracks if hasattr(result, "tracks") else result
-            if not tracks:
-                raise HTTPException(404, "No tracks found")
-
-            requester_id = int(self.sessions[x_session_token]["id"]) if x_session_token and x_session_token in self.sessions else self.bot.user.id
-            username = self._get_user_name(x_session_token, guild_id)
-            is_pl = bool(query.startswith("http") and getattr(result, "is_playlist", False) and len(tracks) > 1)
-
-            if is_pl:
-                pl_info = getattr(result, "playlist_info", None)
-                pl_name = getattr(pl_info, "name", None) or "Playlist de YouTube"
-                batch = list(tracks[:150])
-                if req.play_next and player.current:
-                    for idx, t in enumerate(batch):
-                        t.requester = requester_id
-                        player.queue.insert(idx, t)
-                else:
-                    for t in batch:
-                        player.add(requester_id, t)
-                if not player.current:
-                    await player.play()
-                await self._send_discord_msg(
-                    f"🌐 ▶️ **{username}** agregó la playlist de YouTube **{pl_name}** ({len(batch)} canciones) a la cola desde CriZpy Media Player.",
-                    guild_id,
-                    source="web",
-                )
-                asyncio.create_task(self._broadcast_queue(player))
-                asyncio.create_task(self._refresh_now_playing_embed(guild_id))
-                return {
-                    "queued": _track_dict(batch[0]),
-                    "queued_count": len(batch),
-                    "is_playlist": True,
-                    "playlist_name": pl_name,
-                    "position_in_queue": len(player.queue),
-                }
-
-            track = tracks[0]
-            dur_str = _fmt_ms(track.length)
-            was_playing = bool(player.current)
-            if req.play_next and was_playing:
-                track.requester = requester_id
-                player.queue.insert(0, track)
-                pos = 1
-                msg_text = f"🌐 ⏭️ **{username}** puso para sonar siguiente: **{track.title}** (`{dur_str}`)"
-            elif req.index is not None and was_playing and 0 <= req.index < len(player.queue):
-                track.requester = requester_id
-                player.queue.insert(req.index, track)
-                pos = req.index + 1
-                msg_text = f"🌐 ▶️ **{username}** agregó a la cola (#{pos}): **{track.title}** (`{dur_str}`)"
-            else:
-                player.add(requester_id, track)
-                pos = len(player.queue)
-                pos_tag = f" • Posición #{pos}" if was_playing and pos > 0 else ""
-                msg_text = f"🌐 ▶️ **{username}** agregó a la cola: **{track.title}** (`{dur_str}`){pos_tag}"
-
-            if not player.current:
-                await player.play()
-
-            await self._send_discord_msg(msg_text, guild_id, source="web")
-            asyncio.create_task(self._broadcast_queue(player))
-            if was_playing:
-                asyncio.create_task(self._refresh_now_playing_embed(guild_id))
-
-            return {
-                "queued": _track_dict(track),
-                "position_in_queue": pos,
-                "played_next": bool(req.play_next and was_playing),
-            }
+            return await self._exec_play(
+                guild_id,
+                voice_ch,
+                x_session_token,
+                req.query,
+                index=req.index,
+                play_next=req.play_next,
+            )
 
         # â”€â”€ Summon â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         @app.post("/api/summon")
@@ -1570,111 +1903,88 @@ class WebController(commands.Cog):
             await self._send_discord_msg(f"🌐 **{username}** conectó a {self.bot.user.mention} al canal de voz desde CriZpy Media Player.", guild_id, delete_after=15.0, source="web")
             return {"summoned": True}
 
-        # â”€â”€ Pause / Resume â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # -- Pause / Resume --
         @app.post("/api/pause")
         async def pause(x_api_key: str = Header(...), x_session_token: str = Header(None)):
             await self._verify_key(x_api_key)
             guild_id, voice_ch = self._get_target_guild_and_channel(x_session_token)
             player = self._player(guild_id) if guild_id else None
-            await self._verify_user_in_bot_channel(x_session_token, guild_id, voice_ch, player)
-            
-            if not player or not player.current:
-                raise HTTPException(400, "Nothing is playing")
-            await player.pause(not player.paused)
-            
-            username = self._get_user_name(x_session_token, guild_id)
-            status = "pausó" if player.paused else "reanudó"
-            await self._send_discord_msg(f"🌐 **{username}** {status} la música desde CriZpy Media Player.", guild_id, delete_after=15.0, source="web")
-            asyncio.create_task(self._broadcast_state(player))
-            asyncio.create_task(self._refresh_now_playing_embed(guild_id))
-            return {"paused": player.paused}
+            if player and player.channel and voice_ch and player.channel.id != voice_ch.id:
+                humans_in_bot_ch = [m for m in player.channel.members if not m.bot]
+                if not player.current and not humans_in_bot_ch:
+                    await self._verify_user_in_bot_channel(x_session_token, guild_id, voice_ch, None)
+                    await player.move_to(voice_ch)
+                    username = self._get_user_name(x_session_token, guild_id)
+                    await self._send_discord_msg(
+                        f"🌐 **{username}** conectó a {self.bot.user.mention} al canal de voz desde CriZpy Media Player.",
+                        guild_id,
+                        delete_after=15.0,
+                        source="web",
+                    )
+                    asyncio.create_task(self._broadcast_state(player))
+                    if len(player.queue) > 0:
+                        await player.play()
+                    return {"paused": False, "summoned": True}
 
-        # â”€â”€ Skip â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+            await self._verify_user_in_bot_channel(x_session_token, guild_id, voice_ch, player)
+            username = self._get_user_name(x_session_token, guild_id)
+            if not player or player.channel is None:
+                player = await self._ensure_voice(guild_id, voice_ch)
+                await self._send_discord_msg(
+                    f"🌐 **{username}** conectó a {self.bot.user.mention} al canal de voz desde CriZpy Media Player.",
+                    guild_id,
+                    delete_after=15.0,
+                    source="web",
+                )
+                asyncio.create_task(self._broadcast_state(player))
+                if len(player.queue) > 0 and not player.current:
+                    await player.play()
+                return {"paused": False, "summoned": True}
+            if not player.current and len(player.queue) > 0:
+                await player.play()
+                asyncio.create_task(self._broadcast_state(player))
+                return {"paused": False}
+            return await self._exec_pause(player, guild_id, username)
+
+        # -- Skip --
         @app.post("/api/skip")
         async def skip(x_api_key: str = Header(...), x_session_token: str = Header(None)):
             await self._verify_key(x_api_key)
             guild_id, voice_ch = self._get_target_guild_and_channel(x_session_token)
             player = self._player(guild_id) if guild_id else None
             await self._verify_user_in_bot_channel(x_session_token, guild_id, voice_ch, player)
-            if not player or not player.current:
-                raise HTTPException(400, "Nothing is playing")
-
-            skipped_title = player.current.title
-            await player.skip()
             username = self._get_user_name(x_session_token, guild_id)
-            asyncio.create_task(self._send_discord_msg(
-                f"🌐 ⏭️ **{username}** saltó **{skipped_title}** desde CriZpy Media Player.",
-                guild_id,
-                delete_after=15.0,
-                source="web"
-            ))
-            return {"skipped": True}
+            return await self._exec_skip(player, guild_id, username)
 
-        # â”€â”€ Previous â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # -- Previous --
         @app.post("/api/prev")
         async def prev(x_api_key: str = Header(...), x_session_token: str = Header(None)):
             await self._verify_key(x_api_key)
             guild_id, voice_ch = self._get_target_guild_and_channel(x_session_token)
             player = self._player(guild_id) if guild_id else None
             await self._verify_user_in_bot_channel(x_session_token, guild_id, voice_ch, player)
-            if not player or not player.current:
-                raise HTTPException(400, "Nothing is playing")
-            # Lavalink doesn't natively support prev; seek to 0 as fallback
-            await player.seek(0)
             username = self._get_user_name(x_session_token, guild_id)
-            await self._send_discord_msg(f"🌐 ⏮️ **{username}** reinició la canción actual desde CriZpy Media Player.", guild_id, delete_after=15.0, source="web")
-            return {"rewound": True}
+            return await self._exec_prev(player, guild_id, username)
 
-        # â”€â”€ Stop â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # -- Stop --
         @app.post("/api/stop")
         async def stop(x_api_key: str = Header(...), x_session_token: str = Header(None)):
             await self._verify_key(x_api_key)
             guild_id, voice_ch = self._get_target_guild_and_channel(x_session_token)
             player = self._player(guild_id) if guild_id else None
             await self._verify_user_in_bot_channel(x_session_token, guild_id, voice_ch, player)
-            if not player:
-                raise HTTPException(400, "No player")
-            player.queue.clear()
-            await player.stop()
-            await self._clear_now_playing_buttons(guild_id)
             username = self._get_user_name(x_session_token, guild_id)
-            await self._send_discord_msg(f"🌐 ⏹️ **{username}** detuvo la reproducción y limpió la cola desde CriZpy Media Player.", guild_id, delete_after=15.0, source="web")
-            asyncio.create_task(self._broadcast_state(player))
-            asyncio.create_task(self._broadcast_queue(player))
-            return {"stopped": True}
+            return await self._exec_stop(player, guild_id, username)
 
-        # â”€â”€ Volume â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # -- Volume --
         @app.post("/api/volume")
         async def volume(req: VolumeRequest, x_api_key: str = Header(...), x_session_token: str = Header(None)):
             await self._verify_key(x_api_key)
             guild_id, voice_ch = self._get_target_guild_and_channel(x_session_token)
             player = self._player(guild_id) if guild_id else None
             await self._verify_user_in_bot_channel(x_session_token, guild_id, voice_ch, player)
-            if not player:
-                raise HTTPException(400, "No player")
-            vol = max(0, min(150, req.volume))
-            await player.set_volume(vol)
-            
-            # Sincronizar con el config nativo de Audio de RedBot para que no se reinicie
-            guild = self.bot.get_guild(guild_id)
-            audio_cog = self.bot.get_cog("Audio")
-            if audio_cog and guild:
-                try:
-                    await audio_cog.config.guild(guild).volume.set(vol)
-                except Exception as e:
-                    log.error(f"Failed to sync volume with Audio cog: {e}")
-
             username = self._get_user_name(x_session_token, guild_id)
-            self._schedule_debounced_notice(
-                guild_id,
-                "volume",
-                2.0,
-                f"🌐 🔊 **{username}** ajustó el volumen a **{vol}%** desde CriZpy Media Player.",
-                source="web"
-            )
-            asyncio.create_task(self._broadcast_state(player))
-            asyncio.create_task(self._refresh_now_playing_embed(guild_id))
-            return {"volume": vol}
+            return await self._exec_volume(player, guild_id, username, req.volume, silent=req.silent)
 
         # â”€â”€ Seek â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         @app.post("/api/seek")
@@ -1742,67 +2052,126 @@ class WebController(commands.Cog):
             asyncio.create_task(self._refresh_now_playing_embed(guild_id))
             return {"queue": [_track_dict(t) for t in player.queue]}
 
-        # â”€â”€ Repeat â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # -- Repeat --
         @app.post("/api/repeat")
         async def repeat(x_api_key: str = Header(...), x_session_token: str = Header(None)):
             await self._verify_key(x_api_key)
             guild_id, voice_ch = self._get_target_guild_and_channel(x_session_token)
             player = self._player(guild_id) if guild_id else None
             await self._verify_user_in_bot_channel(x_session_token, guild_id, voice_ch, player)
-            if not player:
-                raise HTTPException(400, "No player")
-            audio_cog = self.bot.get_cog("Audio")
-            current = await audio_cog.config.guild(player.guild).repeat()
-            await audio_cog.config.guild(player.guild).repeat.set(not current)
-            status = "activó" if not current else "desactivó"
             username = self._get_user_name(x_session_token, guild_id)
-            await self._send_discord_msg(f"🌐 🔁 **{username}** {status} la repetición desde CriZpy Media Player.", guild_id, delete_after=15.0, source="web")
-            asyncio.create_task(self._broadcast_state(player))
-            asyncio.create_task(self._refresh_now_playing_embed(guild_id))
-            return {"repeat": not current}
+            return await self._exec_audio_flag(player, guild_id, username, "repeat")
 
-        # â”€â”€ Shuffle â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # -- Shuffle --
         @app.post("/api/shuffle")
         async def shuffle(x_api_key: str = Header(...), x_session_token: str = Header(None)):
             await self._verify_key(x_api_key)
             guild_id, voice_ch = self._get_target_guild_and_channel(x_session_token)
             player = self._player(guild_id) if guild_id else None
             await self._verify_user_in_bot_channel(x_session_token, guild_id, voice_ch, player)
-            if not player:
-                raise HTTPException(400, "No player")
-            audio_cog = self.bot.get_cog("Audio")
-            current = await audio_cog.config.guild(player.guild).shuffle()
-            await audio_cog.config.guild(player.guild).shuffle.set(not current)
-            status = "activó" if not current else "desactivó"
             username = self._get_user_name(x_session_token, guild_id)
-            await self._send_discord_msg(f"🌐 🔀 **{username}** {status} el modo aleatorio desde CriZpy Media Player.", guild_id, delete_after=15.0, source="web")
-            asyncio.create_task(self._broadcast_state(player))
-            asyncio.create_task(self._refresh_now_playing_embed(guild_id))
-            return {"shuffle": not current}
+            return await self._exec_audio_flag(player, guild_id, username, "shuffle")
 
-
-
-        # â”€â”€ Disconnect â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # -- Disconnect --
         @app.post("/api/disconnect")
         async def disconnect(x_api_key: str = Header(...), x_session_token: str = Header(None)):
             await self._verify_key(x_api_key)
             guild_id, voice_ch = self._get_target_guild_and_channel(x_session_token)
             player = self._player(guild_id) if guild_id else None
             await self._verify_user_in_bot_channel(x_session_token, guild_id, voice_ch, player)
-            
-            if not player or player.channel is None:
-                return {"disconnected": False, "not_in_voice": True}
-                
-            player.queue.clear()
-            await player.stop()
-            await player.disconnect()
-            await self._clear_now_playing_buttons(guild_id)
-            
             username = self._get_user_name(x_session_token, guild_id)
-            await self._send_discord_msg(f"**{username}** desconectó a {self.bot.user.mention} del canal de voz desde CriZpy Media Player.", guild_id)
-            
-            asyncio.create_task(self._broadcast_state(player))
-            return {"disconnected": True}
+            return await self._exec_disconnect(player, guild_id, username)
+
+        # -- Voice Command (Groq Whisper + Intent) --
+        @app.post("/api/voice_command")
+        async def voice_command(request: Request, x_api_key: str = Header(...), x_session_token: str = Header(None)):
+            await self._verify_key(x_api_key)
+            guild_id, voice_ch = self._get_target_guild_and_channel(x_session_token)
+            player = self._player(guild_id) if guild_id else None
+            await self._verify_user_in_bot_channel(x_session_token, guild_id, voice_ch, player)
+
+            groq_key = await self._get_groq_key()
+            if not groq_key:
+                raise HTTPException(503, "Groq API Key no configurada (!wc setgroqkey)")
+
+            audio_bytes = await request.body()
+            if len(audio_bytes) < 400:
+                raise HTTPException(400, "Audio muy corto")
+            if len(audio_bytes) > 5 * 1024 * 1024:
+                raise HTTPException(413, "Audio demasiado grande")
+
+            transcript = await self._transcribe_groq(
+                groq_key,
+                audio_bytes,
+                request.headers.get("content-type", "audio/webm"),
+            )
+            if not transcript:
+                return {"ok": False, "transcript": "", "action": "none", "message": "No se escuchó ningún comando"}
+
+            intent = self._parse_voice_intent_local(transcript)
+            if not intent:
+                intent = await self._parse_voice_intent_llm(groq_key, transcript)
+            log.info("Voice command transcript=%r intent=%s", transcript, intent)
+
+            action = (intent.get("action") or "unknown").lower()
+            username = self._get_user_name(x_session_token, guild_id)
+
+            if action == "play" and intent.get("query"):
+                res = await self._exec_play(
+                    guild_id,
+                    voice_ch,
+                    x_session_token,
+                    intent["query"],
+                    play_next=bool(intent.get("play_next")),
+                    via_voice=True,
+                )
+                title = res.get("playlist_name") or (res.get("queued") or {}).get("title") or intent["query"]
+                return {"ok": True, "transcript": transcript, "action": "play", "message": f"▶ {title}", "result": res}
+            if action in ("pause", "resume"):
+                if action == "resume":
+                    force = False
+                else:
+                    force = intent.get("force", True)
+                    if force is None:
+                        force = True
+                res = await self._exec_pause(player, guild_id, username, force=force, via_voice=True)
+                return {"ok": True, "transcript": transcript, "action": action, "message": "⏸️ Pausado" if res["paused"] else "▶️ Reanudado"}
+            if action == "skip":
+                res = await self._exec_skip(player, guild_id, username, via_voice=True)
+                return {"ok": True, "transcript": transcript, "action": "skip", "message": f"⏭️ Saltada: {res.get('skipped_title', '')}"}
+            if action == "prev":
+                await self._exec_prev(player, guild_id, username, via_voice=True)
+                return {"ok": True, "transcript": transcript, "action": "prev", "message": "⏮️ Canción reiniciada"}
+            if action == "stop":
+                await self._exec_stop(player, guild_id, username, via_voice=True)
+                return {"ok": True, "transcript": transcript, "action": "stop", "message": "⏹️ Reproducción detenida"}
+            if action == "clear_queue":
+                if not player:
+                    raise HTTPException(400, "No player")
+                res = await self._exec_clear_queue(player, guild_id, username, via_voice=True)
+                return {"ok": True, "transcript": transcript, "action": "clear_queue", "message": f"🧹 Cola limpiada ({res['cleared']})"}
+            if action in ("volume", "volume_delta"):
+                try:
+                    value = int(intent.get("value", 0))
+                except (TypeError, ValueError):
+                    value = 0
+                if action == "volume_delta":
+                    base = intent.get("base_volume")
+                    if base is None:
+                        base = player.volume if player else 30
+                    value = int(base) + value
+                res = await self._exec_volume(player, guild_id, username, value, via_voice=True)
+                return {"ok": True, "transcript": transcript, "action": "volume", "message": f"🔊 Volumen al {res['volume']}%", "volume": res["volume"]}
+            if action in ("shuffle", "repeat"):
+                res = await self._exec_audio_flag(player, guild_id, username, action, target_state=intent.get("target_state"), via_voice=True)
+                icon = "🔀" if action == "shuffle" else "🔁"
+                label = "Aleatorio" if action == "shuffle" else "Repetir"
+                return {"ok": True, "transcript": transcript, "action": action, "message": f"{icon} {label}: {'ON' if res[action] else 'OFF'}"}
+            if action == "disconnect":
+                await self._exec_disconnect(player, guild_id, username, via_voice=True)
+                return {"ok": True, "transcript": transcript, "action": "disconnect", "message": "🔌 Bot desconectado"}
+
+            return {"ok": False, "transcript": transcript, "action": "unknown", "message": f"No entendí: \"{transcript}\""}
 
         # â”€â”€ WebSocket â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         @app.websocket("/ws")
@@ -1962,6 +2331,17 @@ class WebController(commands.Cog):
             await ctx.message.delete()
         await ctx.send("✅ Client Secret configurado (mensaje borrado por seguridad).")
 
+    @wc_group.command(name="setgroqkey")
+    async def wc_setgroqkey(self, ctx, groq_key: str):
+        """🎙️ Configura la API Key de Groq para comandos de voz (Hazlo por MD)."""
+        await self.config.groq_api_key.set(groq_key.strip())
+        if ctx.guild:
+            try:
+                await ctx.message.delete()
+            except Exception:
+                pass
+        await ctx.send("✅ Groq API Key configurada para comandos de voz.")
+
     @wc_group.command(name="info")
     async def wc_info(self, ctx):
         """ℹ️ Muestra la configuración actual del Web Controller."""
@@ -1977,7 +2357,8 @@ class WebController(commands.Cog):
             f"ðŸ”‘ Key: ||`{key}`||\n"
             f"ðŸ’¬ Canal de texto actual: {txt_ch.mention if txt_ch else 'No configurado'}\n"
             f"ðŸ“¡ Clientes WS: `{len(self.ws_clients)}`\n"
-            f"ðŸ†” Client ID OAuth2: `{cid if cid else 'No configurado'}`"
+            f"ðŸ†” Client ID OAuth2: `{cid if cid else 'No configurado'}`\n"
+            f"🎙️ Groq Voice: `{'Configurada' if await self._get_groq_key() else 'No configurada'}`"
         )
         await ctx.send(msg)
 
