@@ -157,7 +157,7 @@ class PlayerControlView(discord.ui.View):
         asyncio.create_task(self.cog._send_discord_msg(
             f"💬 **{user_disp}** {action} la música desde Discord.",
             self.guild_id,
-            delete_after=15.0,
+            delete_after=10.0,
             source="discord"
         ))
         asyncio.create_task(self.cog._send_toast(f"💬 {user_disp} {action} la música desde Discord", self.guild_id))
@@ -184,7 +184,7 @@ class PlayerControlView(discord.ui.View):
         asyncio.create_task(self.cog._send_discord_msg(
             f"💬 **{user_disp}** reinició la canción desde Discord.",
             self.guild_id,
-            delete_after=15.0,
+            delete_after=10.0,
             source="discord"
         ))
         asyncio.create_task(self.cog._send_toast(f"💬 {user_disp} reinició la canción desde Discord", self.guild_id))
@@ -206,7 +206,7 @@ class PlayerControlView(discord.ui.View):
         asyncio.create_task(self.cog._send_discord_msg(
             f"💬 **{user_disp}** saltó **{skipped_title}** desde Discord.",
             self.guild_id,
-            delete_after=15.0,
+            delete_after=10.0,
             source="discord"
         ))
         asyncio.create_task(self.cog._send_toast(f"💬 {user_disp} saltó la canción desde Discord", self.guild_id))
@@ -229,7 +229,7 @@ class PlayerControlView(discord.ui.View):
         asyncio.create_task(self.cog._send_discord_msg(
             f"💬 **{user_disp}** detuvo la música y limpió la cola desde Discord.",
             self.guild_id,
-            delete_after=15.0,
+            delete_after=10.0,
             source="discord"
         ))
         asyncio.create_task(self.cog._send_toast(f"💬 {user_disp} detuvo la música desde Discord", self.guild_id))
@@ -256,7 +256,7 @@ class PlayerControlView(discord.ui.View):
         asyncio.create_task(self.cog._send_discord_msg(
             f"💬 **{user_disp}** {status_word} el modo aleatorio desde Discord.",
             self.guild_id,
-            delete_after=15.0,
+            delete_after=10.0,
             source="discord"
         ))
         asyncio.create_task(self.cog._send_toast(f"💬 {user_disp} {status_word} el modo aleatorio", self.guild_id))
@@ -498,7 +498,7 @@ class WebController(commands.Cog):
             await player.stop()
             await player.disconnect()
             await self._clear_now_playing_buttons(guild_id)
-            await self._send_discord_msg("ðŸ”Œ Me salí del canal de voz porque pasé 30 minutos completamente solo.", guild_id)
+            await self._send_discord_msg("🔌 Me salí del canal de voz porque pasé 30 minutos completamente solo.", guild_id, delete_after=10.0)
             asyncio.create_task(self._broadcast_state(player))
             asyncio.create_task(self._broadcast_queue(player))
 
@@ -549,7 +549,7 @@ class WebController(commands.Cog):
         async def _runner():
             try:
                 await asyncio.sleep(delay)
-                await self._send_discord_msg(text, guild_id, delete_after=15.0, source=source)
+                await self._send_discord_msg(text, guild_id, delete_after=10.0, source=source)
             except asyncio.CancelledError:
                 pass
             finally:
@@ -557,7 +557,7 @@ class WebController(commands.Cog):
 
         self._debounce_tasks[task_key] = asyncio.create_task(_runner())
 
-    async def _send_discord_msg(self, text: str, guild_id: int, delete_after: float | None = None, source: str | None = None, log_activity: bool = True):
+    async def _send_discord_msg(self, text: str, guild_id: int, delete_after: float | None = 10.0, source: str | None = None, log_activity: bool = True):
         if not guild_id:
             return
         if source is None:
@@ -857,7 +857,7 @@ class WebController(commands.Cog):
                 player = self._player(guild.id)
                 if player and player.current and not player.paused:
                     await player.pause(True)
-                    await self._send_discord_msg("⏸️ Pausé la música porque me dejaron hablando solo (no hay nadie en el canal de voz).", guild.id)
+                    await self._send_discord_msg("⏸️ Pausé la música porque me dejaron hablando solo (no hay nadie en el canal de voz).", guild.id, delete_after=10.0)
                     asyncio.create_task(self._broadcast_state(player))
             else:
                 if guild.id in self.disconnect_timers:
@@ -1275,7 +1275,7 @@ class WebController(commands.Cog):
             await self._send_discord_msg(
                 f"{tag} **{username}** limpió la cola de espera ({count} canciones) desde CriZpy Media Player.",
                 guild_id,
-                delete_after=15.0,
+                delete_after=10.0,
                 source="web",
             )
         asyncio.create_task(self._broadcast_queue(player))
@@ -1362,7 +1362,12 @@ class WebController(commands.Cog):
         if not player.current:
             await player.play()
 
-        await self._send_discord_msg(msg_text, guild_id, source="web")
+        await self._send_discord_msg(
+            msg_text,
+            guild_id,
+            delete_after=None if "agregó a la cola" in msg_text else 10.0,
+            source="web",
+        )
         asyncio.create_task(self._broadcast_queue(player))
         if was_playing:
             asyncio.create_task(self._refresh_now_playing_embed(guild_id))
@@ -1384,7 +1389,7 @@ class WebController(commands.Cog):
         await self._send_discord_msg(
             f"{prefix} **{username}** {status} la música desde CriZpy Media Player.",
             guild_id,
-            delete_after=15.0,
+            delete_after=10.0,
             source="web",
         )
         asyncio.create_task(self._broadcast_state(player))
@@ -1400,7 +1405,7 @@ class WebController(commands.Cog):
         asyncio.create_task(self._send_discord_msg(
             f"{prefix} ⏭️ **{username}** saltó **{skipped_title}** desde CriZpy Media Player.",
             guild_id,
-            delete_after=15.0,
+            delete_after=10.0,
             source="web",
         ))
         return {"skipped": True, "skipped_title": skipped_title}
@@ -1413,7 +1418,7 @@ class WebController(commands.Cog):
         await self._send_discord_msg(
             f"{prefix} ⏮️ **{username}** reinició la canción actual desde CriZpy Media Player.",
             guild_id,
-            delete_after=15.0,
+            delete_after=10.0,
             source="web",
         )
         return {"rewound": True}
@@ -1428,7 +1433,7 @@ class WebController(commands.Cog):
         await self._send_discord_msg(
             f"{prefix} ⏹️ **{username}** detuvo la reproducción y limpió la cola desde CriZpy Media Player.",
             guild_id,
-            delete_after=15.0,
+            delete_after=10.0,
             source="web",
         )
         asyncio.create_task(self._broadcast_state(player))
@@ -1476,7 +1481,7 @@ class WebController(commands.Cog):
             msg = f"{prefix} 🔁 **{username}** {status} la repetición desde CriZpy Media Player."
         else:
             msg = f"{prefix} 🔀 **{username}** {status} el modo aleatorio desde CriZpy Media Player."
-        await self._send_discord_msg(msg, guild_id, delete_after=15.0, source="web")
+        await self._send_discord_msg(msg, guild_id, delete_after=10.0, source="web")
         asyncio.create_task(self._broadcast_state(player))
         asyncio.create_task(self._refresh_now_playing_embed(guild_id))
         return {flag: new_val}
@@ -1516,7 +1521,7 @@ class WebController(commands.Cog):
         await self._send_discord_msg(
             f"{tag} **{username}** {verb} a {self.bot.user.mention} a su canal de voz desde CriZpy Media Player.",
             guild_id,
-            delete_after=15.0,
+            delete_after=10.0,
             source="web",
         )
         asyncio.create_task(self._broadcast_state(player))
@@ -1533,7 +1538,7 @@ class WebController(commands.Cog):
             msg = f"🌐 🎙️ Fino, me abro. **{username}** desconectó a {self.bot.user.mention} desde CriZpy Media Player."
         else:
             msg = f"**{username}** desconectó a {self.bot.user.mention} del canal de voz desde CriZpy Media Player."
-        await self._send_discord_msg(msg, guild_id)
+        await self._send_discord_msg(msg, guild_id, delete_after=10.0)
         asyncio.create_task(self._broadcast_state(player))
         return {"disconnected": True}
 
@@ -2092,7 +2097,7 @@ class WebController(commands.Cog):
                 
             await self._ensure_voice(guild_id, voice_ch)
             username = self._get_user_name(x_session_token, guild_id)
-            await self._send_discord_msg(f"🌐 **{username}** conectó a {self.bot.user.mention} al canal de voz desde CriZpy Media Player.", guild_id, delete_after=15.0, source="web")
+            await self._send_discord_msg(f"🌐 **{username}** conectó a {self.bot.user.mention} al canal de voz desde CriZpy Media Player.", guild_id, delete_after=10.0, source="web")
             return {"summoned": True}
 
         # -- Pause / Resume --
@@ -2110,7 +2115,7 @@ class WebController(commands.Cog):
                     await self._send_discord_msg(
                         f"🌐 **{username}** conectó a {self.bot.user.mention} al canal de voz desde CriZpy Media Player.",
                         guild_id,
-                        delete_after=15.0,
+                        delete_after=10.0,
                         source="web",
                     )
                     asyncio.create_task(self._broadcast_state(player))
@@ -2125,7 +2130,7 @@ class WebController(commands.Cog):
                 await self._send_discord_msg(
                     f"🌐 **{username}** conectó a {self.bot.user.mention} al canal de voz desde CriZpy Media Player.",
                     guild_id,
-                    delete_after=15.0,
+                    delete_after=10.0,
                     source="web",
                 )
                 asyncio.create_task(self._broadcast_state(player))
@@ -2213,7 +2218,7 @@ class WebController(commands.Cog):
                 raise HTTPException(400, "Invalid queue index")
             removed = player.queue.pop(idx)
             username = self._get_user_name(x_session_token, guild_id)
-            await self._send_discord_msg(f"🌐 ❌ **{username}** quitó de la cola: **{removed.title}** desde CriZpy Media Player.", guild_id, delete_after=15.0, source="web")
+            await self._send_discord_msg(f"🌐 ❌ **{username}** quitó de la cola: **{removed.title}** desde CriZpy Media Player.", guild_id, delete_after=10.0, source="web")
             asyncio.create_task(self._broadcast_queue(player))
             asyncio.create_task(self._refresh_now_playing_embed(guild_id))
             return {"removed": _track_dict(removed)}
