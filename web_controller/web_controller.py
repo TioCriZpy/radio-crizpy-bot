@@ -13,11 +13,12 @@ from fastapi import (
     HTTPException,
     Header,
     Request,
+    Response,
     WebSocket,
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 import os
 from pydantic import BaseModel
@@ -306,6 +307,13 @@ class WebController(commands.Cog):
             client_secret="",
             redirect_uri="http://localhost:5173/callback",
             sessions={},
+            cf_api_token="",
+            cf_account_id="",
+            cf_access_group_id="",
+            whitelist_emails=[],
+            whitelist_ids=[],
+            blacklist_ids=[],
+            whitelist_require_guild=True,
         )
         self.config.register_guild(
             text_channel_id=None,
@@ -319,11 +327,37 @@ class WebController(commands.Cog):
         )
 
         # FastAPI app
-        self.app = FastAPI(title="Radio CriZpy API")
+        self.app = FastAPI(
+            title="Radio CriZpy API",
+            docs_url=None,
+            redoc_url=None,
+            openapi_url=None,
+        )
+
+        public_api_paths = {
+            "/api/auth/url",
+            "/api/auth/callback",
+            "/api/auth/session",
+            "/api/auth/logout",
+            "/api/cf-gate",
+        }
+
+        @self.app.middleware("http")
+        async def require_whitelisted_session(request: Request, call_next):
+            path = request.url.path
+            if request.method != "OPTIONS" and path.startswith("/api/") and path not in public_api_paths:
+                token = request.headers.get("x-session-token") or request.cookies.get("crizpy_session")
+                if not await self._is_session_allowed(token):
+                    return JSONResponse(
+                        status_code=401,
+                        content={"detail": "Sesión requerida o revocada. Inicia sesión con Discord."},
+                    )
+            return await call_next(request)
+
         self.app.add_middleware(
             CORSMiddleware,
             allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
-            allow_origin_regex=r"https://.*\.ngrok-free\.dev",
+            allow_origin_regex=os.environ.get("CORS_ORIGIN_REGEX", r"https://.*\.trycloudflare\.com"),
             allow_credentials=True,
             allow_methods=["*"],
             allow_headers=["*"],
@@ -354,6 +388,162 @@ class WebController(commands.Cog):
     async def _get_groq_key(self) -> str:
         key = await self.config.groq_api_key()
         return (key or os.environ.get("GROQ_API_KEY", "")).strip()
+
+    async def _is_user_authorized_for_whitelist(self, user_id: str, email: str | None) -> tuple[bool, str]:
+        uid_str = str(user_id)
+        uid_int = int(user_id)
+        blacklist_ids = set(str(x) for x in (await self.config.blacklist_ids() or []))
+        if uid_str in blacklist_ids:
+            return False, "Acceso denegado: tu cuenta está bloqueada."
+
+        if not email:
+            return False, "Tu cuenta de Discord debe tener un correo válido."
+
+        email_norm = email.strip().lower()
+        try:
+            owner_check = uid_int in getattr(self.bot, "owner_ids", set())
+            if not owner_check:
+                user_obj = self.bot.get_user(uid_int)
+                if user_obj:
+                    owner_check = await self.bot.is_owner(user_obj)
+            if owner_check:
+                return True, "owner"
+        except Exception:
+            pass
+
+        whitelist_ids = set(str(x) for x in (await self.config.whitelist_ids() or []))
+        whitelist_emails = set(str(x).strip().lower() for x in (await self.config.whitelist_emails() or []))
+        if uid_str in whitelist_ids or email_norm in whitelist_emails:
+            return True, "whitelist"
+
+        if await self.config.whitelist_require_guild():
+            for g in self.bot.guilds:
+                if g.get_member(uid_int) is not None:
+                    return True, f"guild:{g.id}"
+            for g in self.bot.guilds:
+                try:
+                    member = await g.fetch_member(uid_int)
+                    if member is not None:
+                        return True, f"guild:{g.id}"
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    continue
+
+        return False, "Acceso denegado: no estás en la whitelist ni compartes servidor con Radio CriZpy."
+
+    def _is_https_request(self, request: Request) -> bool:
+        proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        host = (request.headers.get("host") or "").lower()
+        return proto == "https" or request.url.scheme == "https" or '"https"' in (request.headers.get("cf-visitor") or "")
+
+    def _set_session_cookie(self, response: Response, request: Request, token: str):
+        response.set_cookie(
+            key="crizpy_session",
+            value=token,
+            httponly=True,
+            secure=self._is_https_request(request),
+            samesite="lax",
+            path="/",
+            max_age=60 * 60 * 24 * 30,
+        )
+
+    def _clear_session_cookie(self, response: Response, request: Request):
+        response.delete_cookie(
+            key="crizpy_session",
+            path="/",
+            httponly=True,
+            secure=self._is_https_request(request),
+            samesite="lax",
+        )
+
+    async def _close_ws_for_tokens(self, tokens: set[str]):
+        if not tokens:
+            return
+        for ws, tok in list(self.ws_clients.items()):
+            if tok in tokens:
+                try:
+                    await ws.close(code=1008, reason="Session revoked")
+                except Exception:
+                    pass
+                self.ws_clients.pop(ws, None)
+
+    async def _is_session_allowed(self, token: str | None) -> bool:
+        if not token or token not in self.sessions:
+            return False
+        sdata = self.sessions.get(token) or {}
+        uid_str = str(sdata.get("id") or "")
+        email_norm = str(sdata.get("email") or "").strip().lower()
+        if not uid_str or not email_norm:
+            return False
+        blacklist_ids = set(str(x) for x in (await self.config.blacklist_ids() or []))
+        if uid_str in blacklist_ids:
+            return False
+        whitelist_emails = set(str(x).strip().lower() for x in (await self.config.whitelist_emails() or []))
+        whitelist_ids = set(str(x) for x in (await self.config.whitelist_ids() or []))
+        if email_norm in whitelist_emails or uid_str in whitelist_ids:
+            return True
+        try:
+            if int(uid_str) in getattr(self.bot, "owner_ids", set()):
+                return True
+        except Exception:
+            pass
+        return False
+
+    async def _sync_cf_access_group(self, add_emails: list[str] | None = None, remove_emails: list[str] | None = None) -> tuple[bool, str]:
+        token = (await self.config.cf_api_token() or "").strip()
+        acct = (await self.config.cf_account_id() or "").strip()
+        gid = (await self.config.cf_access_group_id() or "").strip()
+        if not token or not acct or not gid:
+            return False, "Cloudflare Access API no configurado"
+
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/access/groups/{gid}"
+        add_set = {e.strip().lower() for e in (add_emails or []) if e and e.strip()}
+        rem_set = {e.strip().lower() for e in (remove_emails or []) if e and e.strip()}
+
+        try:
+            timeout = aiohttp.ClientTimeout(total=10)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url, headers=headers) as resp:
+                    data = await resp.json()
+                    if resp.status != 200 or not data.get("success"):
+                        return False, f"CF GET {resp.status}"
+                    group = data["result"]
+
+                existing_include = list(group.get("include") or [])
+                kept = []
+                seen_emails = set()
+                for item in existing_include:
+                    em = ((item.get("email") or {}).get("email") or "").strip().lower() if isinstance(item, dict) else ""
+                    if em:
+                        if em in rem_set or em in seen_emails:
+                            continue
+                        seen_emails.add(em)
+                        kept.append({"email": {"email": em}})
+                    else:
+                        kept.append(item)
+
+                for em in sorted(add_set):
+                    if em not in rem_set and em not in seen_emails:
+                        seen_emails.add(em)
+                        kept.append({"email": {"email": em}})
+
+                payload = {
+                    "name": group.get("name", "radio-crizpy-whitelist"),
+                    "include": kept,
+                }
+                if group.get("exclude"):
+                    payload["exclude"] = group["exclude"]
+                if group.get("require"):
+                    payload["require"] = group["require"]
+
+                async with session.put(url, headers=headers, json=payload) as put_resp:
+                    put_data = await put_resp.json()
+                    if put_resp.status != 200 or not put_data.get("success"):
+                        return False, f"CF PUT {put_resp.status}: {put_data.get('errors')}"
+            return True, "ok"
+        except Exception as e:
+            log.warning("Error syncing Cloudflare Access group: %s", e)
+            return False, str(e)
 
     # â”€â”€ Player helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
@@ -422,6 +612,8 @@ class WebController(commands.Cog):
         if not guild_id:
             raise HTTPException(403, "No estás conectado al servidor.")
             
+        if not await self._is_session_allowed(token):
+            raise HTTPException(403, "Tu acceso fue revocado o no estás en la whitelist.")
         user = await self._get_discord_user(token)
         if not user:
             raise HTTPException(403, "Sesión inválida.")
@@ -433,7 +625,7 @@ class WebController(commands.Cog):
         is_super_admin, is_privileged = await self._member_privilege(guild, user)
         
         # Enforce Mandatory Role
-        if not is_privileged:
+        if not is_privileged and guild:
             req_role_id = await self.config.guild(guild).dj_role_id()
             if req_role_id and member:
                 has_req_role = any(r.id == req_role_id for r in member.roles)
@@ -563,7 +755,7 @@ class WebController(commands.Cog):
         if source is None:
             if "desde Discord" in text or text.startswith("💬"):
                 source = "discord"
-            elif "desde CriZpy Media Player" in text or text.startswith("🌐"):
+            elif "desde CriZpy Media Player" in text or "desde Rochela Player" in text or text.startswith("🌐"):
                 source = "web"
             else:
                 source = "bot"
@@ -752,8 +944,8 @@ class WebController(commands.Cog):
 
     async def _broadcast_state(self, player):
         audio_cog = self.bot.get_cog("Audio")
-        repeat = await audio_cog.config.guild(player.guild).repeat()
-        shuffle = await audio_cog.config.guild(player.guild).shuffle()
+        repeat = await audio_cog.config.guild(player.guild).repeat() if audio_cog else False
+        shuffle = await audio_cog.config.guild(player.guild).shuffle() if audio_cog else False
         await self._broadcast({
             "type": "state_change",
             "data": {
@@ -775,15 +967,18 @@ class WebController(commands.Cog):
         }, guild_id=guild_id)
 
     async def _broadcast_queue(self, player):
+        if not hasattr(self, "_last_queue_uris"):
+            self._last_queue_uris = {}
+        self._last_queue_uris[player.guild.id] = [t.uri for t in player.queue]
         await self._broadcast({
             "type": "queue_update",
             "data": [_track_dict(t) for t in player.queue],
         }, guild_id=player.guild.id)
 
-    # â”€â”€ Progress loop â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── Progress loop ──────────────────────────────────────────────
 
     async def _progress_loop(self):
-        self._last_queue_len = {}
+        self._last_queue_uris = {}
         while self._running:
             await asyncio.sleep(1)
             try:
@@ -794,20 +989,18 @@ class WebController(commands.Cog):
 
                 for player in lavalink.active_players():
                     guild_id = player.guild.id
-                    current_q_len = len(player.queue)
-                    last_len = self._last_queue_len.get(guild_id, 0)
-                    
-                    if current_q_len > last_len:
-                        new_track = player.queue[-1]
-                        await self._broadcast({
-                            "type": "track_added",
-                            "data": {"title": new_track.title}
-                        }, guild_id=guild_id)
+                    current_uris = [t.uri for t in player.queue]
+                    prev_uris = self._last_queue_uris.get(guild_id, [])
+
+                    if current_uris != prev_uris:
+                        if len(current_uris) > len(prev_uris):
+                            prev_set = set(prev_uris)
+                            added = next((t for t in player.queue if t.uri not in prev_set), player.queue[-1])
+                            await self._broadcast({
+                                "type": "track_added",
+                                "data": {"title": added.title}
+                            }, guild_id=guild_id)
                         await self._broadcast_queue(player)
-                    elif current_q_len < last_len:
-                        await self._broadcast_queue(player)
-                        
-                    self._last_queue_len[guild_id] = current_q_len
 
                     if not player.current or player.paused or not self.ws_clients:
                         continue
@@ -969,8 +1162,9 @@ class WebController(commands.Cog):
         cleaned = (text or "").strip()
         pattern = (
             r"^(?:co[nñ]o|verga|maric[oa]|mamag[uü]evo|mamahuevo|huev[oó]n|g[uü]ev[oó]n|"
-            r"we[oó]n|cham[oa]|(?:mi\s+)?pana|compa|bro|mano|hermano|vale|no\s+joda|nojoda|"
-            r"oye|ey|epa|mira|a\s+ver|por\s+favor|porfa)\b[,.:;!\s-]*"
+            r"we[oó]n|cham[oa]|(?:mi\s+)?(?:pana|rey|loco|compa|compadre|compai|hermano|bro|mano)|"
+            r"convive|pap[aá]|viejo|menor|causa|chic[oa]|vale|no\s+joda|nojoda|na['’]?guar[aá]|"
+            r"oye|ey|epa|mira|a\s+ver|por\s+favor|porfa|de\s+pana|qu[eé]\s+bola)\b[,.:;!\s-]*"
         )
         while True:
             nxt = re.sub(pattern, "", cleaned, flags=re.IGNORECASE).strip()
@@ -989,14 +1183,23 @@ class WebController(commands.Cog):
             r"\b(?:pa\s+la|para\s+la)\s+(?:mierda|verga|chingada)\b",
             r"\b(?:la)\s+(?:vaina|mierda)\s+(?:esa|esta)\b",
             r"\b(?:esta|esa)\s+(?:vaina|mierda|verga|porqueria|basura)\b",
-            r"\b(?:un\s+momentico|un\s+momento|un\s+pelo|un\s+poquito|dos\s+rayitas)\b",
-            r"\b(?:ahora\s+mismo|ahorita|de\s+una|no\s+joda|nojoda|mi\s+pana)\b",
+            r"\b(?:un\s+momentico|un\s+momento|un\s+ratico|un\s+rato|un\s+pelito|un\s+pelo|un\s+tin|un\s+chin|un\s+poquito|dos\s+rayitas)\b",
+            r"\b(?:ahora\s+mismo|ahorita|de\s+una|de\s+pana|al\s+pelo|no\s+joda|nojoda|mi\s+(?:pana|rey|loco)|naguara)\b",
             r"\b(?:cono|verga|marico|marica|mamaguevo|mamahuevo|huevon|guevon|weon|"
-            r"chamo|chama|pana|compa|bro|mano|hermano|vale|burda|pues|pajuo)\b",
+            r"chamo|chama|pana|compa|compadre|compai|convive|papa|viejo|menor|causa|"
+            r"bro|mano|hermano|vale|burda|pues|pajuo|fino|ahi)\b",
         )
         for pat in filler_patterns:
             cleaned = re.sub(pat, " ", cleaned)
         return re.sub(r"\s+", " ", cleaned).strip()
+
+    @staticmethod
+    def _volume_delta_amount(norm: str) -> int:
+        if re.search(r"\b(?:un\s+pelito|un\s+pelo|un\s+tin|un\s+chin|un\s+poquito|poquito|poco)\b", norm):
+            return 8
+        if re.search(r"\b(?:burda|bastante|mucho|un\s+verguero|duro|fuerte|duro\s+ahi)\b", norm):
+            return 25
+        return 15
 
     def _parse_voice_intent_local(self, raw_text: str) -> dict | None:
         text = self._strip_wake_prefix(raw_text)
@@ -1006,30 +1209,48 @@ class WebController(commands.Cog):
 
         norm = self._strip_accents(text).lower().strip(" .,!?;:¡¿\"'")
         norm = re.sub(
-            r"[,\s]+(?:por\s+favor|porfa|pues|vale|chamo|chama|pana|maric[oa]|verga|cono|no\s+joda|nojoda|hermano|bro|mano)$",
+            r"[,\s]+(?:por\s+favor|porfa|pues|vale|chamo|chama|pana|maric[oa]|verga|cono|no\s+joda|nojoda|hermano|bro|mano|mi\s+(?:pana|rey|loco)|compa|compadre|papa|menor)$",
             "",
             norm,
         ).strip()
-        # Normalize Whisper variants of "pa'ca" (pa'ca, pa’ aca, pa aca, para aca, paca)
+        # Normalize Whisper variants of "pa'ca" / "pa'tras"
         norm = re.sub(r"\b(?:pa['’]?\s*a?ca|para\s+aca)\b", "paca", norm)
+        norm = re.sub(r"\b(?:pa['’]?\s*a?tras|para\s+atras)\b", "patras", norm)
         clean = self._strip_venezuelan_filler(norm)
 
         # 1. Explicit queue/control intents before generic play matching
-        if re.search(r"\b(limpia|limpiar|vacia|vaciar|borra|borrar|bota|quita)\b.*\bcola\b", norm):
+        if re.search(r"\b(limpia|limpiar|vacia|vaciar|borra|borrar|bota|botar|quita|quitar|tumba|tumbar|elimina|eliminar|saca|sacar)\b.*\b(cola|lista|espera|canciones)\b", norm) or re.search(
+            r"\b(?:borron\s+y\s+cuenta\s+nueva|bota\s+todo\s+lo\s+que\s+viene)\b",
+            norm,
+        ):
             return {"action": "clear_queue"}
 
         # Check explicit play commands that might contain words like "vete", "fuera", "para", "dale"
+        play_verb_re = (
+            r"(?:reproduce|busca(?:me)?|toca(?:me)?|agrega(?:me)?|mete(?:le|me)?|suena(?:me)?|"
+            r"lanzate|lanza(?:me)?|tirate|tira(?:me)?|zumbate|zumba(?:me)?|sueltate|suelta(?:me)?|"
+            r"mandate|manda(?:me)?|echame|echate|montate|monta(?:me)?|clavate|coloca(?:me)?|"
+            r"dale\s+con|vamos\s+con|pon\s+a\s+sonar|quiero\s+escuchar|queue)"
+        )
+        control_after_pon_re = (
+            r"^pon(?:me|le|lo|la)?[,.:;\s]+(?:en\s+|a\s+|al\s+|el\s+|la\s+|un\s+|otra\s+)?"
+            r"(?:pausa|play|sonar|freno|aleatorio|shuffle|random|repetir|repeticion|bucle|loop|"
+            r"volumen|mudo|mute|cero|cien|maximo|todo\s+volumen|full\s+volumen|"
+            r"proxima|siguiente|que\s+viene|desde\s+cero|mas\s+(?:duro|alto|fuerte|bajo|bajito|pasito|suave|recio)|"
+            r"bajito|suave|duro|fuerte|\d{1,3})"
+        )
+        is_join_with_play_verb = bool(
+            re.search(r"\b(?:paca|aqui|aca|conmigo|(?:a|en|pa|pal)\s+(?:la\s+llamada|mi\s+llamada|el\s+canal|mi\s+canal))\b", clean)
+        )
         is_explicit_play = bool(
-            re.match(
-                r"^(?:reproduce|busca(?:me)?|toca|agrega|mete|suena|quiero\s+escuchar|queue)[,.:;\s]+\S+",
-                norm,
+            (
+                re.match(rf"^{play_verb_re}[,.:;\s]+\S+", norm)
+                and not is_join_with_play_verb
+                and not re.match(r"^(?:suelta|echate|echame|lanzate|tirate|zumbate|mandate|montate|mete(?:le|me)?)[,.:;\s]+(?:la\s+musica|el\s+tema|la\s+cancion|eso|la\s+proxima|patras|pa\s+atras)\b", clean)
             )
             or (
-                re.match(r"^pon(?:me|l[oa][,.:;\s]+de)?[,.:;\s]+\S+", norm)
-                and not re.match(
-                    r"^pon(?:me|lo|la)?[,.:;\s]+(?:en\s+)?(?:pausa|play|aleatorio|shuffle|repetir|repeticion|bucle|loop|volumen|la\s+proxima|siguiente|mas\s+(?:duro|alto|bajo|pasito|recio)|a\s+\d|al\s+\d)",
-                    norm,
-                )
+                re.match(r"^pon(?:me|le|l[oa](?:[,.:;\s]+de)?)?[,.:;\s]+\S+", norm)
+                and not re.match(control_after_pon_re, norm)
             )
         )
 
@@ -1044,79 +1265,96 @@ class WebController(commands.Cog):
                 r"aterriza|aparecete|llegate|metete|montate|conecta\s+el\s+bot|entra\s+el\s+bot)" + join_loc + r"?$",
                 clean,
             ) or re.match(
-                r"^(?:echate|ladeate|pasate|pegate|mandate|mosca)" + join_loc + r"$",
+                r"^(?:echate|ladeate|pasate|pegate|mandate|lanzate|zumbate|tirate|mosca|metete|conectate)" + join_loc + r"$",
                 clean,
             ):
                 return {"action": "join"}
 
             # Resume before disconnect so "arranca la musica" stays resume while bare "arranca" disconnects
             if re.match(
-                r"^(?:arranca|echale|dale)\s+(?:la\s+musica|el\s+tema|la\s+cancion|eso)$",
+                r"^(?:arranca|echale|dale|suelta|prende|activa|pon\s+a\s+sonar)\s+(?:la\s+musica|el\s+tema|la\s+cancion|la\s+rumba|eso)$",
                 norm,
             ) or re.match(
-                r"^(?:(?:dale|pon)\s+)?(reanuda|reanudar|continua|continuar|resume|sigue|despausa|despausar|play|quita la pausa|quitar pausa)(?: la musica| la cancion| el tema| esto)?$",
+                r"^(?:(?:dale|pon)\s+)?(reanuda|reanudar|continua|continuar|resume|sigue|siguela|siguelo|sigue\s+rodando|que\s+siga|sigue\s+la\s+rumba|despausa|despausar|play|quita\s+la\s+pausa|quitar\s+pausa|sueltala|sueltalo|arrancala|arrancalo|prendelo|prendela|zumbale|dale\s+plomo|plomo|echale\s+bolas?|echale\s+pichon|dale\s+gas|dale\s+chola|ponla\s+a\s+sonar)(?:(?:\s+a)?(?:\s+la\s+musica|\s+la\s+cancion|\s+el\s+tema|\s+la\s+rumba|\s+esto))?$",
                 clean,
-            ) or clean in ("dale", "dale play", "echale"):
+            ) or clean in ("dale", "dale play", "echale", "plomo"):
                 return {"action": "pause", "force": False}
 
             # Disconnect (including Venezuelan slang and "se fue la luz" anywhere in phrase)
             if re.search(r"\bse\s+fue\s+la\s+luz\b", norm) or re.search(
-                r"\b(desconecta|desconectate|desconectarse|salte|sal\s+del\s+canal|sal\s+de\s+(?:aqui|aca)|"
-                r"fuera(?:\s+de\s+(?:aqui|aca))?|vete|largate|abrete|abrite|pirate|pierdete|"
-                r"rajate|borrate|sacate|desaparecete|chao\s+bot|hasta\s+luego\s+bot)\b",
+                r"\b(desconecta|desconectate|desconectarse|salte|bajate|sal\s+del\s+canal|sal\s+de\s+(?:aqui|aca|la\s+llamada)|bajate\s+de\s+la\s+llamada|"
+                r"fuera(?:\s+de\s+(?:aqui|aca))?|vete(?:\s+a\s+dormir)?|duermete|pa\s+tu\s+casa|largate|abrete|abrite|pirate|pierdete|"
+                r"rajate|borrate|sacate|desaparecete|chao\s+(?:bot|pescao)|hasta\s+luego\s+bot)\b",
                 clean,
             ) or re.match(r"^arranca(?:\s+de\s+(?:aqui|aca))?$", clean):
                 return {"action": "disconnect"}
 
-            # Skip (check "quita/cambia esa vaina/mierda" before generic stop)
+            # Skip (check "quita/cambia/bota esa vaina/mierda" before generic stop)
             if re.match(
-                r"^(?:quita|cambia|pasa|salta|saltate|saltala|saltalo)\s+(?:esta|esa)\s+(?:vaina|mierda|cancion|tema)$",
+                r"^(?:quita|cambia|pasa|salta|saltate|saltala|saltalo|bota|brinca|brincala|brincalo|zafa|zafala)\s+(?:esta|esa)\s+(?:vaina|mierda|cancion|tema|ladilla|chimbo|boleta)$",
                 norm,
             ) or re.match(
-                r"^(?:quita\s+(?:esto|eso)|esa\s+no|esta\s+no|otra\s+vaina|echale\s+la\s+proxima|pon\s+la\s+proxima)$",
+                r"^(?:quita\s+(?:esto|eso)|bota\s+(?:eso|esto)|esa\s+no|esta\s+no|otra\s+vaina|otro\s+tema|otra\s+cancion|la\s+que\s+sigue|pon\s+la\s+que\s+viene|cambia\s+el\s+(?:disco|cassette|casete)|pasa\s+a\s+la\s+otra|dale\s+a\s+la\s+(?:otra|siguiente)|echale\s+la\s+proxima|pon\s+la\s+proxima|que\s+(?:ladilla|chimbo|boleta))$",
                 clean,
             ) or re.match(
-                r"^(salta|saltar|saltate|saltala|saltalo|siguiente|next|pasa|pasala|pasalo|otra|cambia|cambiala|cambialo|proxima)(?: esta| cancion| tema| la cancion)?$",
+                r"^(salta|saltar|saltate|saltala|saltalo|siguiente|next|dale\s+next|pasa|pasala|pasalo|otra|cambia|cambiala|cambialo|proxima|bota|botala|botalo|brinca|brincala|brincalo|zafala)(?:\s+esta|\s+cancion|\s+tema|\s+la\s+cancion)?$",
                 clean,
             ):
                 return {"action": "skip"}
 
-            # Pause (check "para un momentico" before generic stop; include "pauza" Whisper typo)
-            if re.match(r"^para(?:te)?\s+un\s+moment(?:ico|o)$", norm) or re.match(
-                r"^(?:(?:pon|ponlo|ponla|dale|haz|mete)\s+(?:en\s+)?)?(pausa|pauza|pausar|pause|pausalo|pausala|aguanta|esperate|frena)(?: la musica| la cancion| el tema| esto| el bot)?$",
+            # Pause (check "para un momentico/ratico" & "aguanta la pela/el carro" before generic stop; include "pauza" Whisper typo)
+            if re.match(
+                r"^(?:para(?:te)?\s+(?:un\s+(?:moment(?:ico|o)|rat(?:ico|o)|pelo|pelito)|el\s+carro)|"
+                r"aguanta(?:\s+(?:un\s+(?:moment(?:ico|o)|rat(?:ico|o)|pelo)|la\s+pela|el\s+carro))?|"
+                r"(?:coge|agarra)\s+minimo(?:\s+un\s+(?:moment(?:ico|o)|rat(?:ico|o)|pelo|pelito))?|dame\s+un\s+(?:chance|break)|ponle\s+freno)$",
+                norm,
+            ) or re.match(
+                r"^(?:(?:pon|ponlo|ponla|dale|haz|mete)\s+(?:en\s+)?)?(pausa|pauza|pausar|pause|pausalo|pausala|aguanta|aguantala|aguantalo|aguantate|espera|esperate|esperame|frena|frenala|frenalo|parala|paralo|parale|calmala|calmate|quieta|quieto)(?:\s+la\s+musica|\s+la\s+cancion|\s+el\s+tema|\s+esto|\s+el\s+bot)?$",
                 clean,
             ):
                 return {"action": "pause", "force": True}
 
             # Stop
             if re.match(
-                r"^(?:apaga\s+(?:eso|la\s+musica)|quita\s+la\s+musica|para\s+(?:esa|esta)\s+(?:vaina|mierda)|ya\s+basta|callate\s+la\s+jeta)$",
+                r"^(?:apaga\s+(?:eso|la\s+musica|esa\s+vaina|el\s+rancho)|quita\s+la\s+musica|"
+                r"(?:para|corta|mata|tumba)\s+(?:esa|esta)\s+(?:vaina|mierda)|"
+                r"(?:corta|mata|tumba)\s+(?:eso|esto|la\s+musica)|"
+                r"se\s+acabo\s+(?:la\s+rumba|el\s+bochinche)|cierra\s+el\s+chinchorro|no\s+mas\s+musica|"
+                r"ya\s+basta|basta\s+ya|hasta\s+aqui|callate\s+la\s+jeta)$",
                 norm,
-            ) or re.match(r"^(para|parar|deten|detener|stop|callate|apaga)( la musica| todo| esto)?$", clean):
+            ) or re.match(r"^(para|parar|deten|detener|stop|callate|apaga|corta|cortala|cortalo|mata|matala|matalo|tumba|tumbala|tumbalo|frena)(?:\s+la\s+musica|\s+todo|\s+esto)?$", clean):
                 return {"action": "stop"}
 
             # Previous / restart
-            if re.match(r"^(anterior|reinicia|reiniciar|desde el principio|atras|devuelve|devolver)$", clean):
+            if re.match(
+                r"^(?:anterior|la\s+anterior|reinicia|reiniciar|desde\s+el\s+principio|desde\s+(?:cero|el\s+inicio)|"
+                r"ponla\s+desde\s+cero|otra\s+vez\s+esta|de\s+nuevo\s+esta|repitela|atras|patras|echala\s+patras|"
+                r"devuelve|devolver|devuelvela|devuelvelo|rebobina|rebobinala|rebobinalo)$",
+                clean,
+            ):
                 return {"action": "prev"}
 
-        if re.search(r"\b(aleatorio|shuffle|mezcla)\b", norm):
+        if re.search(r"\b(aleatorio|shuffle|random|revuelve|revuelvela|mezcla|mezclala|al\s+azar|desordena\s+la\s+cola)\b", norm):
             target = None
-            if re.search(r"\b(activa|activar|pon|poner|prende|prender|on|si)\b", norm):
+            if re.search(r"\b(activa|activar|pon|ponlo|ponla|poner|prende|prender|on|si)\b", norm):
                 target = True
             elif re.search(r"\b(desactiva|desactivar|quita|quitar|apaga|apagar|off|no)\b", norm):
                 target = False
             return {"action": "shuffle", "target_state": target}
 
-        if re.search(r"\b(repeticion|repetir|repeat|bucle|loop)\b", norm):
+        if re.search(r"\b(repeticion|repetir|repeat|bucle|loop|que\s+se\s+repita|una\s+y\s+otra\s+vez|repitelo)\b", norm):
             target = None
-            if re.search(r"\b(activa|activar|pon|poner|prende|prender|on|si)\b", norm):
+            if re.search(r"\b(activa|activar|pon|ponlo|ponla|poner|prende|prender|on|si)\b", norm):
                 target = True
             elif re.search(r"\b(desactiva|desactivar|quita|quitar|apaga|apagar|off|no)\b", norm):
                 target = False
             return {"action": "repeat", "target_state": target}
 
-        if re.match(r"^(mute|silencia|silencio|calla|callalo)( el bot)?$", clean):
+        if re.match(r"^(?:mute|mutea|mutealo|muteala|silencia|silencio|calla|callalo|callala|ponlo\s+en\s+(?:mute|mudo)|sin\s+(?:sonido|volumen)|quitale\s+el\s+sonido|bajalo\s+a\s+cero)(?:\s+el\s+bot)?$", clean):
             return {"action": "volume", "value": 0}
+
+        if re.match(r"^(?:(?:ponlo|subelo|sube|pon)\s+)?(?:a\s+todo\s+volumen|al\s+maximo|al\s+cien|full\s+volumen|todo\s+volumen)$", norm):
+            return {"action": "volume", "value": 100}
 
         vol_norm = norm
         word_nums = {
@@ -1127,40 +1365,57 @@ class WebController(commands.Cog):
         for w, d in word_nums.items():
             vol_norm = re.sub(rf"\b{w}\b", d, vol_norm)
 
-        m_vol_num = re.search(r"(?:volumen|sonido|audio).*?\b(\d{1,3})\b|\b(?:ponlo|subelo|bajalo|pon|sube|baja)\s+(?:a|al)\s+(\d{1,3})\b", vol_norm)
+        m_vol_num = re.search(
+            r"(?:volumen|sonido|audio).*?\b(\d{1,3})\b|\b(?:ponlo|ponla|subelo|subela|bajalo|bajala|pon|sube|baja)\s+(?:a|al|en)\s+(\d{1,3})\b",
+            vol_norm,
+        )
         if m_vol_num:
             val = int(m_vol_num.group(1) or m_vol_num.group(2))
             return {"action": "volume", "value": max(0, min(150, val))}
 
-        if re.search(r"\b(sube|subele|aumenta|mas duro|mas alto|mas recio|arriba|dale volumen|ponle mas duro)\b", clean) and (
-            "volumen" in clean or "musica" in clean or "sonido" in clean or len(clean.split()) <= 4
-        ):
-            return {"action": "volume_delta", "value": 15}
-        if re.search(r"\b(baja|bajale|disminuye|mas bajo|mas pasito|abajo)\b", clean) and (
-            "volumen" in clean or "musica" in clean or "sonido" in clean or len(clean.split()) <= 4
-        ):
-            return {"action": "volume_delta", "value": -15}
+        delta_amt = self._volume_delta_amount(norm)
+        if (
+            re.search(r"\b(sube|subele|subelo|subela|aumenta|mas\s+duro|mas\s+alto|mas\s+fuerte|mas\s+recio|arriba|dale\s+volumen|dale\s+mas|dale\s+cana|dale\s+duro|dale\s+chola\s+al\s+volumen|ponle\s+mas\s+duro|ponlo\s+(?:duro|fuerte)|revientalo)\b", clean)
+            and ("volumen" in clean or "musica" in clean or "sonido" in clean or len(clean.split()) <= 4)
+        ) or re.search(r"\b(?:no\s+(?:se\s+oye|escucho|oigo)\s+nada|esta\s+muy\s+(?:bajito|pasito))\b", norm):
+            return {"action": "volume_delta", "value": delta_amt}
+
+        if (
+            re.search(r"\b(baja|bajale|bajalo|bajala|disminuye|mas\s+bajo|mas\s+bajito|mas\s+pasito|mas\s+suave|suavizalo|abajo|ponlo\s+(?:bajito|suave))\b", clean)
+            and ("volumen" in clean or "musica" in clean or "sonido" in clean or "bulla" in clean or len(clean.split()) <= 4)
+        ) or re.search(r"\b(?:bajale\s+(?:dos|a\s+la\s+bulla)|mucha\s+bulla|esta\s+muy\s+(?:duro|alto)|me\s+vas\s+a\s+dejar\s+sordo)\b", norm):
+            return {"action": "volume_delta", "value": -delta_amt}
 
         m_play = re.match(
-            r"^(?:pon(?:me|l[oa][,.:;\s]+de)?|reproduce|busca(?:me)?|toca|agrega|mete|suena|quiero\s+escuchar|play|queue)[,.:;\s]+(.+)$",
+            r"^(?:pon\s+a\s+sonar|pon(?:me|le|l[oa](?:[,.:;\s]+de)?)?|reproduce|b[uú]sca(?:me)?|t[oó]ca(?:me)?|agr[eé]ga(?:me)?|m[eé]t(?:ele|eme|e)|su[eé]na(?:me)?|l[aá]nzate|lanza(?:me)?|t[ií]rate|tira(?:me)?|z[uú]mbate|zumba(?:me)?|su[eé]ltate|suelta(?:me)?|m[aá]ndate|manda(?:me)?|[eé]chame|[eé]chate|m[oó]ntate|monta(?:me)?|cl[aá]vate|col[oó]ca(?:me)?|dale\s+con|vamos\s+con|quiero\s+escuchar|play|queue)[,.:;\s]+(.+)$",
             text,
             flags=re.IGNORECASE,
         )
         if m_play:
             q = m_play.group(1).strip()
             q = re.sub(
-                r"^(?:la\s+canci[oó]n\s+(?:de\s+)?|el\s+tema\s+(?:de\s+)?|el\s+v[ií]deo\s+(?:de\s+)?|algo\s+de\s+)[,.:;\s]*",
+                r"^(?:la\s+canci[oó]n\s+(?:de\s+)?|el\s+tema\s+(?:de\s+)?|una\s+(?:canci[oó]n\s+)?de\s+|un\s+tema\s+de\s+|el\s+v[ií]deo\s+(?:de\s+)?|algo\s+de\s+)[,.:;\s]*",
                 "",
                 q,
                 flags=re.IGNORECASE,
             ).strip()
             play_next = False
-            if re.match(r"^(?:siguiente|de\s+siguiente)\s+", q, flags=re.IGNORECASE):
+            if re.match(r"^(?:siguiente|de\s+siguiente|de\s+pr[oó]xima|pa['’]?\s*la\s+pr[oó]xima|de\s+seguida|en\s+seguida|de\s+primera)\s+", q, flags=re.IGNORECASE):
                 play_next = True
-                q = re.sub(r"^(?:siguiente|de\s+siguiente)\s+", "", q, flags=re.IGNORECASE).strip()
-            elif re.search(r"\s+(?:siguiente|despu[eé]s\s+de\s+esta)$", q, flags=re.IGNORECASE):
+                q = re.sub(
+                    r"^(?:siguiente|de\s+siguiente|de\s+pr[oó]xima|pa['’]?\s*la\s+pr[oó]xima|de\s+seguida|en\s+seguida|de\s+primera)\s+",
+                    "",
+                    q,
+                    flags=re.IGNORECASE,
+                ).strip()
+            elif re.search(r"\s+(?:siguiente|de\s+pr[oó]xima|pa['’]?\s*la\s+pr[oó]xima|de\s+seguida|despu[eé]s\s+de\s+esta)$", q, flags=re.IGNORECASE):
                 play_next = True
-                q = re.sub(r"\s+(?:siguiente|despu[eé]s\s+de\s+esta)$", "", q, flags=re.IGNORECASE).strip()
+                q = re.sub(
+                    r"\s+(?:siguiente|de\s+pr[oó]xima|pa['’]?\s*la\s+pr[oó]xima|de\s+seguida|despu[eé]s\s+de\s+esta)$",
+                    "",
+                    q,
+                    flags=re.IGNORECASE,
+                ).strip()
             q = re.sub(r"[,\s]+(?:por\s+favor|porfa)[.!?]*$", "", q, flags=re.IGNORECASE).strip(" .,!?")
             if q:
                 return {"action": "play", "query": q, "play_next": play_next}
@@ -1186,7 +1441,7 @@ class WebController(commands.Cog):
         form.add_field("language", "es")
         form.add_field(
             "prompt",
-            "Ok CriZpy, Radio CriZpy, pon, reproduce, salta, sáltate, pásala, siguiente, pausa, pause, aguanta, reanuda, dale, para, detén, únete, vente pa'cá, cáete, métete en la llamada, conéctate, arrímate, se fue la luz, fuera de aquí, salte, lárgate, ábrete, pírate, vete, vaina, volumen, sube, súbele, baja, bájale, aleatorio, repite, limpia la cola.",
+            "Ok CriZpy, Radio CriZpy, pon, lánzate, tírate, zúmbate, échame, métele, reproduce, salta, bótala, bríncala, pásala, qué ladilla, pausa, aguanta la pela, coge mínimo, frena, reanuda, dale plomo, échale bolas, para, corta eso, túmbala, únete, vente pa'cá, cáete, métete en la llamada, se fue la luz, fuera de aquí, chao pescao, sube burda, súbelo un pelo, bájale dos, a todo volumen, mutea, aleatorio, bucle, limpia la cola.",
         )
         form.add_field("response_format", "json")
         form.add_field("temperature", "0")
@@ -1213,26 +1468,23 @@ class WebController(commands.Cog):
 
         sys_prompt = (
             "Eres el parser de comandos de Radio CriZpy (bot de musica en Discord). "
-            "El usuario habla espanol venezolano informal, jerga y groserias (ej. coño, verga, vaina, mierda, chamo, marico); "
+            "El usuario habla espanol venezolano informal, modismos, jerga y groserias (ej. coño, verga, vaina, mierda, chamo, marico, mi rey, convive, naguara, burda); "
             "ignora los insultos/relleno y extrae la intencion real. "
             "Convierte la frase a JSON estricto con campos: "
             "action (uno de: play, pause, resume, skip, prev, stop, volume, volume_delta, shuffle, repeat, clear_queue, join, disconnect, unknown), "
-            "query (string para play), value (entero para volume 0-150 o volume_delta), play_next (boolean), target_state (boolean o null para shuffle/repeat). "
+            "query (string para play), value (entero para volume 0-150 o volume_delta: +-8 si dice un pelo/un tin/poquito, +-15 normal, +-25 si dice burda/bastante/duro), play_next (boolean), target_state (boolean o null para shuffle/repeat). "
             "Ejemplos: "
-            "'vente pa aca' -> {\"action\":\"join\"}, "
-            "'metete en la llamada' -> {\"action\":\"join\"}, "
-            "'caite al canal' -> {\"action\":\"join\"}, "
-            "'unete a mi canal' -> {\"action\":\"join\"}, "
-            "'salte de esta mierda' -> {\"action\":\"disconnect\"}, "
-            "'se fue la luz' -> {\"action\":\"disconnect\"}, "
-            "'fuera de aqui' -> {\"action\":\"disconnect\"}, "
-            "'vete pal carajo' -> {\"action\":\"disconnect\"}, "
-            "'pasala / quita esa vaina' -> {\"action\":\"skip\"}, "
-            "'para esa vaina / apaga eso' -> {\"action\":\"stop\"}, "
-            "'aguanta un momentico' -> {\"action\":\"pause\"}, "
-            "'dale play / arranca la musica' -> {\"action\":\"resume\"}, "
-            "'bajale dos rayitas' -> {\"action\":\"volume_delta\",\"value\":-15}, "
-            "'ponle mas duro' -> {\"action\":\"volume_delta\",\"value\":15}. "
+            "'lanzate/zumbate/metele un vallenato' -> {\"action\":\"play\",\"query\":\"un vallenato\",\"play_next\":false}, "
+            "'vente pa aca / metete en la llamada / caite' -> {\"action\":\"join\"}, "
+            "'salte de esta mierda / se fue la luz / chao pescao' -> {\"action\":\"disconnect\"}, "
+            "'pasala / quita esa vaina / botala / que ladilla' -> {\"action\":\"skip\"}, "
+            "'para esa vaina / apaga el rancho / corta eso / tumbala' -> {\"action\":\"stop\"}, "
+            "'aguanta la pela / coge minimo / frena ahi' -> {\"action\":\"pause\"}, "
+            "'dale plomo / echale bolas / arranca la musica' -> {\"action\":\"resume\"}, "
+            "'echala pa atras / desde cero' -> {\"action\":\"prev\"}, "
+            "'bajale dos rayitas / bajale a la bulla' -> {\"action\":\"volume_delta\",\"value\":-15}, "
+            "'sube burda el volumen' -> {\"action\":\"volume_delta\",\"value\":25}, "
+            "'ponle un pelito mas duro' -> {\"action\":\"volume_delta\",\"value\":8}. "
             "Responde SOLO JSON valido."
         )
         payload = {
@@ -1471,6 +1723,8 @@ class WebController(commands.Cog):
         if not player:
             raise HTTPException(400, "No player")
         audio_cog = self.bot.get_cog("Audio")
+        if not audio_cog:
+            raise HTTPException(503, "Módulo de audio no disponible")
         cfg_attr = getattr(audio_cog.config.guild(player.guild), flag)
         current = await cfg_attr()
         new_val = (not current) if target_state is None else bool(target_state)
@@ -1556,11 +1810,42 @@ class WebController(commands.Cog):
             redirect_uri = await self.config.redirect_uri()
             if not client_id:
                 raise HTTPException(500, "Client ID not configured")
-            url = f"https://discord.com/api/oauth2/authorize?client_id={client_id}&redirect_uri={redirect_uri}&response_type=code&scope=identify"
+            url = f"https://discord.com/api/oauth2/authorize?client_id={client_id}&redirect_uri={redirect_uri}&response_type=code&scope=identify%20email"
             return {"url": url}
 
+        @app.get("/api/auth/session")
+        async def auth_session(request: Request, response: Response, x_session_token: str = Header(None)):
+            token = x_session_token or request.cookies.get("crizpy_session")
+            if not await self._is_session_allowed(token):
+                err = JSONResponse(
+                    status_code=403,
+                    content={"detail": "Sesión no autorizada o fuera de la whitelist."},
+                )
+                self._clear_session_cookie(err, request)
+                return err
+            self._set_session_cookie(response, request, token)
+            return {"valid": True, "user": self.sessions[token], "session_token": token}
+
+        @app.post("/api/auth/logout")
+        async def auth_logout(request: Request, response: Response, x_session_token: str = Header(None)):
+            token = x_session_token or request.cookies.get("crizpy_session")
+            if token and token in self.sessions:
+                self.sessions.pop(token, None)
+                asyncio.create_task(self.config.sessions.set(self.sessions))
+                await self._close_ws_for_tokens({token})
+            self._clear_session_cookie(response, request)
+            return {"ok": True}
+
+        @app.get("/api/cf-check")
+        async def cf_check():
+            return {"ok": True}
+
+        @app.get("/api/cf-gate")
+        async def cf_gate():
+            return RedirectResponse(url="/")
+
         @app.post("/api/auth/callback")
-        async def auth_callback(req: AuthCallbackRequest):
+        async def auth_callback(req: AuthCallbackRequest, request: Request, response: Response):
             client_id = await self.config.client_id()
             client_secret = await self.config.client_secret()
             redirect_uri = await self.config.redirect_uri()
@@ -1589,14 +1874,37 @@ class WebController(commands.Cog):
                     user_data = await resp.json()
                     
             user_id = user_data["id"]
+            email = (user_data.get("email") or "").strip().lower()
+            verified = bool(user_data.get("verified", False))
+            if not email or not verified:
+                raise HTTPException(403, "Tu cuenta de Discord debe tener un correo verificado.")
+
+            allowed, reason = await self._is_user_authorized_for_whitelist(user_id, email)
+            if not allowed:
+                log.warning("Whitelist denied user %s (%s): %s", user_id, email, reason)
+                raise HTTPException(403, reason)
+
+            wl_emails = list(await self.config.whitelist_emails() or [])
+            if email not in [str(e).strip().lower() for e in wl_emails]:
+                wl_emails.append(email)
+                await self.config.whitelist_emails.set(wl_emails)
+
+            wl_ids = [str(x) for x in (await self.config.whitelist_ids() or [])]
+            if str(user_id) not in wl_ids:
+                wl_ids.append(str(user_id))
+                await self.config.whitelist_ids.set(wl_ids)
+
+            asyncio.create_task(self._sync_cf_access_group(add_emails=[email]))
+
             username = user_data.get("global_name") or user_data.get("username")
             avatar = f"https://cdn.discordapp.com/avatars/{user_id}/{user_data['avatar']}.png" if user_data.get("avatar") else None
-            
+
             session_token = secrets.token_urlsafe(32)
-            user_info = {"id": user_id, "name": username, "avatar": avatar, "last_guild_id": None}
+            user_info = {"id": user_id, "name": username, "email": email, "avatar": avatar, "last_guild_id": None}
             self.sessions[session_token] = user_info
             asyncio.create_task(self.config.sessions.set(self.sessions))
-            
+
+            self._set_session_cookie(response, request, session_token)
             return {"session_token": session_token, "user": user_info}
 
         # â”€â”€ State â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -1625,8 +1933,8 @@ class WebController(commands.Cog):
                 return {"playing": False}
             t = player.current
             audio_cog = self.bot.get_cog("Audio")
-            repeat = await audio_cog.config.guild(player.guild).repeat()
-            shuffle = await audio_cog.config.guild(player.guild).shuffle()
+            repeat = await audio_cog.config.guild(player.guild).repeat() if audio_cog else False
+            shuffle = await audio_cog.config.guild(player.guild).shuffle() if audio_cog else False
             return {
                 "playing": True,
                 **_track_dict(t),
@@ -2227,8 +2535,9 @@ class WebController(commands.Cog):
         @app.post("/api/reorder")
         async def reorder(req: ReorderRequest, x_api_key: str = Header(...), x_session_token: str = Header(None)):
             await self._verify_key(x_api_key)
-            guild_id, _ = self._get_target_guild_and_channel(x_session_token)
-            player = self._player(guild_id)
+            guild_id, voice_ch = self._get_target_guild_and_channel(x_session_token)
+            player = self._player(guild_id) if guild_id else None
+            await self._verify_user_in_bot_channel(x_session_token, guild_id, voice_ch, player)
             if not player or not player.queue:
                 raise HTTPException(400, "Queue empty")
             
@@ -2399,8 +2708,12 @@ class WebController(commands.Cog):
             if api_key != expected:
                 await websocket.close(code=1008, reason="Invalid API Key")
                 return
+            token = session_token or websocket.cookies.get("crizpy_session")
+            if not token or not await self._is_session_allowed(token):
+                await websocket.close(code=1008, reason="Unauthorized")
+                return
             await websocket.accept()
-            self.ws_clients[websocket] = session_token
+            self.ws_clients[websocket] = token
             log.info("WebSocket client connected (%d total)", len(self.ws_clients))
             try:
                 while True:
@@ -2560,6 +2873,127 @@ class WebController(commands.Cog):
             except Exception:
                 pass
         await ctx.send("✅ Groq API Key configurada para comandos de voz.")
+
+    @wc_group.command(name="setcftoken")
+    async def wc_setcftoken(self, ctx, cf_token: str):
+        """🛡️ Configura el API Token de Cloudflare para sincronizar la whitelist (Hazlo por MD)."""
+        await self.config.cf_api_token.set(cf_token.strip())
+        if ctx.guild:
+            try:
+                await ctx.message.delete()
+            except Exception:
+                pass
+        await ctx.send("✅ Cloudflare API Token guardado para sincronizar Access.")
+
+    @wc_group.group(name="whitelist", invoke_without_command=True)
+    async def wc_whitelist(self, ctx):
+        """🛡️ Gestiona la whitelist de Radio CriZpy."""
+        await ctx.send("Usa: `!wc whitelist list`, `!wc whitelist add <correo_o_id>`, `!wc whitelist remove <correo_o_id>`")
+
+    @wc_whitelist.command(name="list")
+    async def wc_whitelist_list(self, ctx):
+        emails = await self.config.whitelist_emails() or []
+        ids = await self.config.whitelist_ids() or []
+        bl = await self.config.blacklist_ids() or []
+        req_g = await self.config.whitelist_require_guild()
+        await ctx.send(
+            f"**🛡️ Whitelist Radio CriZpy**\n"
+            f"• Requiere servidor compartido: `{req_g}`\n"
+            f"• Correos ({len(emails)}): `{', '.join(emails) if emails else 'Ninguno'}`\n"
+            f"• IDs manuales ({len(ids)}): `{', '.join(str(i) for i in ids) if ids else 'Ninguno'}`\n"
+            f"• Blacklist IDs ({len(bl)}): `{', '.join(str(i) for i in bl) if bl else 'Ninguno'}`"
+        )
+
+    @wc_whitelist.command(name="add")
+    async def wc_whitelist_add(self, ctx, target: str):
+        target = target.strip()
+        if "@" in target:
+            em = target.lower()
+            emails = [str(e).strip().lower() for e in (await self.config.whitelist_emails() or [])]
+            if em not in emails:
+                emails.append(em)
+                await self.config.whitelist_emails.set(emails)
+            ok, msg = await self._sync_cf_access_group(add_emails=[em])
+            await ctx.send(f"✅ Correo `{em}` agregado a whitelist (CF Access: `{msg}`).")
+        else:
+            uid = target.strip("<@!>")
+            ids = [str(x) for x in (await self.config.whitelist_ids() or [])]
+            if uid not in ids:
+                ids.append(uid)
+                await self.config.whitelist_ids.set(ids)
+            await ctx.send(f"✅ ID `{uid}` agregado a whitelist.")
+
+    @wc_whitelist.command(name="remove")
+    async def wc_whitelist_remove(self, ctx, target: str):
+        target = target.strip()
+        if "@" in target:
+            em = target.lower()
+            emails = [str(e).strip().lower() for e in (await self.config.whitelist_emails() or []) if str(e).strip().lower() != em]
+            await self.config.whitelist_emails.set(emails)
+            revoked_tokens = set()
+            for tok, sdata in list(self.sessions.items()):
+                if str((sdata or {}).get("email") or "").strip().lower() == em:
+                    self.sessions.pop(tok, None)
+                    revoked_tokens.add(tok)
+            await self.config.sessions.set(self.sessions)
+            await self._close_ws_for_tokens(revoked_tokens)
+            ok, msg = await self._sync_cf_access_group(remove_emails=[em])
+            await ctx.send(f"🗑️ Correo `{em}` removido de whitelist y sesiones revocadas (CF Access: `{msg}`).")
+        else:
+            uid = target.strip("<@!>")
+            ids = [str(x) for x in (await self.config.whitelist_ids() or []) if str(x) != uid]
+            await self.config.whitelist_ids.set(ids)
+            removed_emails = []
+            revoked_tokens = set()
+            for tok, sdata in list(self.sessions.items()):
+                if str((sdata or {}).get("id") or "") == uid:
+                    if (sdata or {}).get("email"):
+                        removed_emails.append(str(sdata["email"]).strip().lower())
+                    self.sessions.pop(tok, None)
+                    revoked_tokens.add(tok)
+            await self.config.sessions.set(self.sessions)
+            await self._close_ws_for_tokens(revoked_tokens)
+            if removed_emails:
+                emails = [str(e).strip().lower() for e in (await self.config.whitelist_emails() or []) if str(e).strip().lower() not in removed_emails]
+                await self.config.whitelist_emails.set(emails)
+                await self._sync_cf_access_group(remove_emails=removed_emails)
+            await ctx.send(f"🗑️ ID `{uid}` removido de whitelist y sesiones revocadas.")
+
+    @wc_group.group(name="blacklist", invoke_without_command=True)
+    async def wc_blacklist(self, ctx):
+        await ctx.send("Usa: `!wc blacklist add <id>` o `!wc blacklist remove <id>`")
+
+    @wc_blacklist.command(name="add")
+    async def wc_blacklist_add(self, ctx, user_id: str):
+        uid = user_id.strip("<@!>")
+        bl = [str(x) for x in (await self.config.blacklist_ids() or [])]
+        if uid not in bl:
+            bl.append(uid)
+            await self.config.blacklist_ids.set(bl)
+        ids = [str(x) for x in (await self.config.whitelist_ids() or []) if str(x) != uid]
+        await self.config.whitelist_ids.set(ids)
+        removed_emails = []
+        revoked_tokens = set()
+        for tok, sdata in list(self.sessions.items()):
+            if str((sdata or {}).get("id") or "") == uid:
+                if (sdata or {}).get("email"):
+                    removed_emails.append(str(sdata["email"]).strip().lower())
+                self.sessions.pop(tok, None)
+                revoked_tokens.add(tok)
+        await self.config.sessions.set(self.sessions)
+        await self._close_ws_for_tokens(revoked_tokens)
+        if removed_emails:
+            emails = [str(e).strip().lower() for e in (await self.config.whitelist_emails() or []) if str(e).strip().lower() not in removed_emails]
+            await self.config.whitelist_emails.set(emails)
+            await self._sync_cf_access_group(remove_emails=removed_emails)
+        await ctx.send(f"⛔ Usuario `{uid}` bloqueado y expulsado de whitelist/CF Access.")
+
+    @wc_blacklist.command(name="remove")
+    async def wc_blacklist_remove(self, ctx, user_id: str):
+        uid = user_id.strip("<@!>")
+        bl = [str(x) for x in (await self.config.blacklist_ids() or []) if str(x) != uid]
+        await self.config.blacklist_ids.set(bl)
+        await ctx.send(f"✅ Usuario `{uid}` removido de la lista negra.")
 
     @wc_group.command(name="info")
     async def wc_info(self, ctx):
