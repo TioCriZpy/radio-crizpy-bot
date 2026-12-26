@@ -82,6 +82,12 @@ class ImportYoutubePlaylistRequest(BaseModel):
     url: str
     name: str | None = None
 
+class AutoRadioRequest(BaseModel):
+    enabled: bool | None = None
+
+class SaveCurrentToPlaylistRequest(BaseModel):
+    playlist_name: str = "Favoritos"
+
 # â”€â”€ Helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 _YT_RE = re.compile(r"(?:youtube\.com/watch\?v=|youtu\.be/)([a-zA-Z0-9_-]{11})")
@@ -291,6 +297,32 @@ class PlayerControlView(discord.ui.View):
         )
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
+    @discord.ui.button(label="❤️ Favorito", style=discord.ButtonStyle.secondary, custom_id="wc_fav", row=1)
+    async def save_favorite(self, interaction: discord.Interaction, button: discord.ui.Button):
+        player = self.cog._player(self.guild_id)
+        if not player or not player.current:
+            return await interaction.response.send_message("No hay nada sonando.", ephemeral=True)
+        try:
+            res = await self.cog._exec_save_current_to_playlist(
+                interaction.user,
+                self.guild_id,
+                player,
+                playlist_name="Favoritos",
+                via_discord=True,
+            )
+            if res.get("already_saved"):
+                await interaction.response.send_message(
+                    f"💛 **{res['title']}** ya estaba en tu playlist **{res['playlist']}**.",
+                    ephemeral=True,
+                )
+            else:
+                await interaction.response.send_message(
+                    f"❤️ Guardada **{res['title']}** en tu playlist **{res['playlist']}**.",
+                    ephemeral=True,
+                )
+        except Exception as e:
+            await interaction.response.send_message(f"No se pudo guardar en Favoritos: {e}", ephemeral=True)
+
 # â”€â”€ Cog â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 class WebController(commands.Cog):
@@ -321,6 +353,8 @@ class WebController(commands.Cog):
             activity_log=[],
             dj_role_id=None,
             priority_role_id=None,
+            auto_radio=False,
+            saved_queue=None,
         )
         self.config.register_user(
             playlists={}
@@ -375,6 +409,10 @@ class WebController(commands.Cog):
         self.last_np_msgs = {}
         self._search_cache = {}  # { query_lower: (timestamp_float, response_dict) }
         self._debounce_tasks = {}  # { (guild_id, key): asyncio.Task }
+        self._auto_radio_fails = {}  # { guild_id: int }
+        self._auto_radio_busy = set()  # { guild_id }
+        self._last_track_dict = {}  # { guild_id: dict }
+        self._snapshot_tasks = {}  # { guild_id: asyncio.Task }
 
         self._setup_routes()
 
@@ -797,6 +835,7 @@ class WebController(commands.Cog):
         audio_cog = self.bot.get_cog("Audio")
         repeat = await audio_cog.config.guild(player.guild).repeat() if (audio_cog and player) else False
         shuffle = await audio_cog.config.guild(player.guild).shuffle() if (audio_cog and player) else False
+        auto_radio = await self.config.guild(guild).auto_radio() if guild else False
 
         embed = discord.Embed(
             title="⏸️ En Pausa" if is_paused else "🎶 Sonando",
@@ -811,6 +850,8 @@ class WebController(commands.Cog):
                 flags += " • 🔀 Aleatorio"
             if repeat:
                 flags += " • 🔁 Repetir"
+            if auto_radio:
+                flags += " • 📻 Auto"
             embed.add_field(name="🎛️ Estado", value=flags, inline=True)
             if player.queue:
                 next_t = player.queue[0]
@@ -946,6 +987,9 @@ class WebController(commands.Cog):
         audio_cog = self.bot.get_cog("Audio")
         repeat = await audio_cog.config.guild(player.guild).repeat() if audio_cog else False
         shuffle = await audio_cog.config.guild(player.guild).shuffle() if audio_cog else False
+        auto_radio = await self.config.guild(player.guild).auto_radio()
+        saved_q = await self.config.guild(player.guild).saved_queue()
+        has_saved_queue = bool(saved_q and (saved_q.get("current") or saved_q.get("queue")))
         await self._broadcast({
             "type": "state_change",
             "data": {
@@ -953,6 +997,8 @@ class WebController(commands.Cog):
                 "volume": player.volume,
                 "repeat": repeat,
                 "shuffle": shuffle,
+                "auto_radio": bool(auto_radio),
+                "has_saved_queue": has_saved_queue,
                 "connected": (player.channel is not None),
             },
         }, guild_id=player.guild.id)
@@ -970,6 +1016,8 @@ class WebController(commands.Cog):
         if not hasattr(self, "_last_queue_uris"):
             self._last_queue_uris = {}
         self._last_queue_uris[player.guild.id] = [t.uri for t in player.queue]
+        if player.current or player.queue:
+            self._schedule_queue_snapshot(player.guild.id)
         await self._broadcast({
             "type": "queue_update",
             "data": [_track_dict(t) for t in player.queue],
@@ -1064,6 +1112,10 @@ class WebController(commands.Cog):
             guild_id = player.guild.id
             if event_type == lavalink.LavalinkEvents.TRACK_START:
                 self._last_track_title = player.current.title if player.current else None
+                self._auto_radio_fails[guild_id] = 0
+                if player.current:
+                    self._last_track_dict[guild_id] = _track_dict(player.current)
+                    self._schedule_queue_snapshot(guild_id)
                 await self._broadcast_track(player.current, guild_id)
                 await self._broadcast_queue(player)
                 
@@ -1128,12 +1180,500 @@ class WebController(commands.Cog):
                 lavalink.LavalinkEvents.TRACK_STUCK,
                 lavalink.LavalinkEvents.FORCED_DISCONNECT,
             ):
+                if event_type == lavalink.LavalinkEvents.QUEUE_END:
+                    guild = self.bot.get_guild(guild_id)
+                    auto_radio = await self.config.guild(guild).auto_radio() if guild else False
+                    if auto_radio and not player.queue and player.channel and any(not m.bot for m in player.channel.members):
+                        if self._auto_radio_fails.get(guild_id, 0) < 3 and guild_id not in self._auto_radio_busy:
+                            asyncio.create_task(self._maybe_auto_radio(player, guild_id))
+                            return
                 await self._clear_now_playing_buttons(guild_id)
                 if not player.current or event_type == lavalink.LavalinkEvents.QUEUE_END:
                     await self._broadcast_track(None, guild_id)
                 await self._broadcast_state(player)
         except Exception as e:
             log.error(f"Error in lavalink event handler: {e}")
+
+    # -- Queue Recovery, Auto-Radio & Playlist Helpers --
+
+    @staticmethod
+    def _find_best_playlist_name(playlists: dict, spoken_name: str) -> str | None:
+        if not playlists or not spoken_name:
+            return None
+        target = WebController._strip_accents(spoken_name).lower().strip(" .,!?;:\"'")
+        target = re.sub(r"^(?:mi\s+|la\s+|el\s+|los\s+|las\s+)?(?:playlist|lista|carpeta)(?:\s+de)?\s+", "", target).strip()
+        target = re.sub(r"\s+(?:en\s+aleatorio|aleatorio|shuffle|random|mezclad[oa])$", "", target).strip()
+        if not target:
+            return None
+        norm_map = {WebController._strip_accents(k).lower().strip(): k for k in playlists.keys()}
+        if target in norm_map:
+            return norm_map[target]
+        for nk, orig in norm_map.items():
+            if target in nk or nk in target:
+                return orig
+        choices = list(norm_map.keys())
+        try:
+            from rapidfuzz import process as rf_process
+            best = rf_process.extractOne(target, choices, score_cutoff=58)
+            if best:
+                return norm_map[best[0]]
+        except Exception:
+            import difflib
+            matches = difflib.get_close_matches(target, choices, n=1, cutoff=0.55)
+            if matches:
+                return norm_map[matches[0]]
+        return None
+
+    async def _save_queue_snapshot(self, guild_id: int):
+        guild = self.bot.get_guild(guild_id)
+        player = self._player(guild_id)
+        if not guild or not player:
+            return
+        if not player.current and not player.queue:
+            return
+        try:
+            snapshot = {
+                "current": _track_dict(player.current) if player.current else None,
+                "position_ms": int(player.position or 0) if player.current else 0,
+                "queue": [_track_dict(t) for t in list(player.queue)[:100]],
+                "volume": int(player.volume or 30),
+                "saved_at": datetime.now(timezone.utc).isoformat(),
+            }
+            await self.config.guild(guild).saved_queue.set(snapshot)
+        except Exception as e:
+            log.debug(f"Could not save queue snapshot for {guild_id}: {e}")
+
+    def _schedule_queue_snapshot(self, guild_id: int, delay: float = 2.0):
+        old = self._snapshot_tasks.pop(guild_id, None)
+        if old and not old.done():
+            old.cancel()
+        async def _runner():
+            try:
+                await asyncio.sleep(delay)
+                await self._save_queue_snapshot(guild_id)
+            except asyncio.CancelledError:
+                pass
+            finally:
+                self._snapshot_tasks.pop(guild_id, None)
+        self._snapshot_tasks[guild_id] = asyncio.create_task(_runner())
+
+    @staticmethod
+    def _clean_artist_name(raw_author: str, raw_title: str = "") -> str:
+        author = (raw_author or "").strip()
+        author = re.sub(r"\s*[-–—]\s*topic\s*$", "", author, flags=re.IGNORECASE)
+        author = re.sub(r"\s*(?:vevo|official|oficial|channel|music)\s*$", "", author, flags=re.IGNORECASE)
+        author = author.strip(" -–—|")
+        generic = {"", "various artists", "youtube", "unknown", "desconocido", "vevo"}
+        if author.lower() in generic and raw_title and re.search(r"\s[-–—]\s", raw_title):
+            author = re.split(r"\s[-–—]\s", raw_title, maxsplit=1)[0].strip()
+        return author
+
+    @staticmethod
+    def _normalize_song_title(raw_title: str, artist_hint: str = "") -> str:
+        t = WebController._strip_accents(raw_title or "").lower()
+        # Strip noisy bracket/paren tags (official video, audio, lyric, hd, etc.)
+        t = re.sub(
+            r"[\(\[][^)\]]*(?:official|oficial|video|audio|lyric|letra|visualizer|visualiser|hd|4k|hq|mv|m/v|explicit|clean|remaster|animated|clip|music\s*video|videoclip|letra|sub\s*esp|espanol)[^)\]]*[\)\]]",
+            " ",
+            t,
+        )
+        # Strip trailing tags after pipe
+        t = re.sub(r"\|.*$", " ", t)
+        # Strip artist prefix ("artist - song") or suffix ("song - artist")
+        if artist_hint:
+            a_norm = WebController._strip_accents(artist_hint).lower().strip()
+            if len(a_norm) >= 2:
+                t = re.sub(rf"^{re.escape(a_norm)}\s*[-–—:]\s*", " ", t)
+                t = re.sub(rf"\s*[-–—:]\s*{re.escape(a_norm)}$", " ", t)
+        # Strip feat/ft credits
+        t = re.sub(r"\b(?:feat\.?|ft\.?|featuring)\s+[^(\[–—-]+", " ", t)
+        # Strip common noise words left outside parens
+        t = re.sub(r"\b(?:official\s+video|video\s+oficial|official\s+audio|audio\s+oficial|lyric\s+video|lyrics|letra|visualizer|videoclip|full\s+hd|hd|4k)\b", " ", t)
+        t = re.sub(r"[^a-z0-9\s]", " ", t)
+        return re.sub(r"\s+", " ", t).strip()
+
+    @staticmethod
+    def _is_live_or_unwanted(raw_title: str) -> bool:
+        t = WebController._strip_accents(raw_title or "").lower()
+        if re.search(
+            r"\b(?:en\s+vivo|concierto|concert|recital|festival|unplugged|tiny\s+desk|coachella|lollapalooza|"
+            r"vina\s+del\s+mar|live\s+action|live\s+session|live\s+performance|live\s+version|live\s+video|"
+            r"live\s+at|live\s+from|live\s+in|live\s+on|live\s+tour|world\s+tour|presentacion|show\s+en\s+vivo|"
+            r"sesion\s+en\s+vivo|acustico\s+en\s+vivo|fancam|fan\s+cam|karaoke|instrumental|reaction|reaccion|"
+            r"slowed|sped\s+up|nightcore|8d\s+audio|full\s+album|album\s+completo|enganchado|megamix|"
+            r"horas?\s+de\s+musica|1\s*hour|2\s*hours?)\b",
+            t,
+        ):
+            return True
+        if re.search(r"[\(\[\-–—\|]\s*live\b|\blive\s*[\)\]]|\blive\s*$", t):
+            return True
+        return False
+
+    @staticmethod
+    def _matches_same_artist(cand_author: str, cand_title: str, target_artist: str) -> bool:
+        a_norm = WebController._strip_accents(target_artist or "").lower().strip()
+        a_norm = re.sub(r"[^a-z0-9\s]", " ", a_norm)
+        a_norm = re.sub(r"\s+", " ", a_norm).strip()
+        if len(a_norm) < 2:
+            return True
+        ca = WebController._strip_accents(cand_author or "").lower()
+        ct = WebController._strip_accents(cand_title or "").lower()
+        hay_author = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", ca)).strip()
+        hay_title = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", ct)).strip()
+        if a_norm in hay_author or a_norm in hay_title:
+            return True
+        # Handle comma/feat/x primary artist names (e.g. "Feid, Bad Bunny" -> "feid")
+        first_part = re.split(r"[,/&x]|\bfeat\b|\bft\b|\by\b", a_norm, maxsplit=1)[0].strip()
+        if len(first_part) >= 3 and (first_part in hay_author or first_part in hay_title):
+            return True
+        return False
+
+    @staticmethod
+    def _is_same_song(cand_title: str, recent_norm_titles: list[str], artist_hint: str = "") -> bool:
+        cn = WebController._normalize_song_title(cand_title, artist_hint)
+        if not cn:
+            return True
+        for rn in recent_norm_titles:
+            if not rn:
+                continue
+            if cn == rn:
+                return True
+            if len(cn) >= 4 and len(rn) >= 4:
+                if re.search(rf"\b{re.escape(cn)}\b", rn) or re.search(rf"\b{re.escape(rn)}\b", cn):
+                    return True
+            try:
+                from rapidfuzz import fuzz as rf_fuzz
+                if rf_fuzz.ratio(cn, rn) >= 78:
+                    return True
+            except Exception:
+                import difflib
+                if difflib.SequenceMatcher(None, cn, rn).ratio() >= 0.78:
+                    return True
+        return False
+
+    async def _maybe_auto_radio(self, player, guild_id: int):
+        import random
+        if guild_id in self._auto_radio_busy:
+            return
+        self._auto_radio_busy.add(guild_id)
+        try:
+            guild = self.bot.get_guild(guild_id)
+            if not guild or not player or player.queue:
+                return
+            if not await self.config.guild(guild).auto_radio():
+                return
+            seed_track = self._last_track_dict.get(guild_id)
+            hist = await self.config.guild(guild).history() or []
+            if not seed_track and hist:
+                seed_track = hist[0]
+            if not seed_track:
+                await self._clear_now_playing_buttons(guild_id)
+                await self._broadcast_track(None, guild_id)
+                await self._broadcast_state(player)
+                return
+
+            recent_uris = {h.get("uri") for h in hist[:30] if h.get("uri")}
+            if seed_track.get("uri"):
+                recent_uris.add(seed_track["uri"])
+
+            artist = self._clean_artist_name(seed_track.get("author", ""), seed_track.get("title", ""))
+            recent_norm_titles = []
+            for item in [seed_track] + list(hist[:30]):
+                norm_t = self._normalize_song_title(item.get("title", ""), artist)
+                if norm_t and norm_t not in recent_norm_titles:
+                    recent_norm_titles.append(norm_t)
+
+            queries = []
+            if artist:
+                queries.append(f"ytsearch:{artist} exitos")
+                queries.append(f"ytsearch:{artist} canciones")
+                queries.append(f"ytsearch:{artist}")
+            else:
+                raw_t = (seed_track.get("title") or "").strip()
+                if raw_t:
+                    queries.append(f"ytsearch:{raw_t} mix")
+
+            strict_candidates = []
+            loose_candidates = []
+            seen_candidate_norms = set()
+
+            for q in queries:
+                result = await self._ll_load_tracks(q)
+                tracks = result.tracks if result and hasattr(result, "tracks") else []
+                for t in tracks[:25]:
+                    if not t.uri or t.uri in recent_uris:
+                        continue
+                    dur_ms = int(t.length or 0)
+                    if dur_ms < 60 * 1000 or dur_ms > 8 * 60 * 1000:
+                        continue
+                    if self._is_live_or_unwanted(t.title):
+                        continue
+                    if self._is_same_song(t.title, recent_norm_titles, artist):
+                        continue
+                    c_norm = self._normalize_song_title(t.title, artist)
+                    if c_norm in seen_candidate_norms:
+                        continue
+                    seen_candidate_norms.add(c_norm)
+                    if artist and self._matches_same_artist(getattr(t, "author", ""), t.title, artist):
+                        strict_candidates.append(t)
+                    else:
+                        loose_candidates.append(t)
+                if len(strict_candidates) >= 6:
+                    break
+
+            pool = strict_candidates[:6] if strict_candidates else loose_candidates[:4]
+            chosen = random.choice(pool) if pool else None
+
+            if not chosen or not await self.config.guild(guild).auto_radio() or player.queue or player.current:
+                if not chosen:
+                    self._auto_radio_fails[guild_id] = self._auto_radio_fails.get(guild_id, 0) + 1
+                    await self._clear_now_playing_buttons(guild_id)
+                    await self._broadcast_track(None, guild_id)
+                    await self._broadcast_state(player)
+                return
+
+            player.add(self.bot.user.id, chosen)
+            if not player.current:
+                await player.play()
+            self._auto_radio_fails[guild_id] = 0
+            await self._send_discord_msg(
+                f"📻 Auto-Radio agregó: **{chosen.title}** (`{_fmt_ms(chosen.length)}`)",
+                guild_id,
+                delete_after=15.0,
+                source="bot",
+            )
+            await self._send_toast(f"📻 Auto-Radio: {chosen.title}", guild_id)
+            asyncio.create_task(self._broadcast_queue(player))
+        except Exception as e:
+            self._auto_radio_fails[guild_id] = self._auto_radio_fails.get(guild_id, 0) + 1
+            log.warning(f"Auto-Radio failed for guild {guild_id}: {e}")
+        finally:
+            self._auto_radio_busy.discard(guild_id)
+
+    async def _exec_save_current_to_playlist(
+        self,
+        user,
+        guild_id: int,
+        player,
+        playlist_name: str = "Favoritos",
+        via_voice: bool = False,
+        via_discord: bool = False,
+    ):
+        if not player or not player.current:
+            raise HTTPException(400, "No hay nada sonando")
+        track_d = _track_dict(player.current)
+        target_name = (playlist_name or "Favoritos").strip() or "Favoritos"
+        already_saved = False
+        async with self.config.user(user).playlists() as pls:
+            if target_name not in pls:
+                matched = self._find_best_playlist_name(pls, target_name) if target_name.lower() != "favoritos" else None
+                if matched:
+                    target_name = matched
+                else:
+                    pls[target_name] = []
+            if any(t.get("uri") == track_d.get("uri") for t in pls[target_name]):
+                already_saved = True
+            else:
+                pls[target_name].append(track_d)
+        if via_voice or via_discord:
+            tag = "💬" if via_discord else "🌐 🎙️"
+            if not already_saved:
+                asyncio.create_task(self._log_activity(
+                    guild_id,
+                    f"{tag} {user.display_name} guardó '{track_d['title']}' en playlist '{target_name}'",
+                    source="discord" if via_discord else "web",
+                ))
+        return {"playlist": target_name, "title": track_d["title"], "already_saved": already_saved}
+
+    async def _exec_load_playlist(
+        self,
+        user,
+        guild_id: int,
+        voice_ch,
+        playlist_name: str,
+        shuffle: bool = False,
+        username: str = "",
+        via_voice: bool = False,
+    ):
+        import random
+        playlists = await self.config.user(user).playlists()
+        if playlist_name not in playlists:
+            raise HTTPException(404, "Playlist no encontrada")
+
+        player = await self._ensure_voice(guild_id, voice_ch)
+        tracks_to_load = list(playlists[playlist_name])
+        if not tracks_to_load:
+            return {"loaded": 0, "playlist": playlist_name, "shuffle": shuffle}
+
+        if shuffle:
+            random.shuffle(tracks_to_load)
+
+        first_loaded = False
+        start_idx = 0
+        for idx, t in enumerate(tracks_to_load):
+            start_idx = idx + 1
+            try:
+                result = await self._ll_load_tracks(t["uri"])
+                if result and hasattr(result, "tracks") and result.tracks:
+                    player.add(user.id, result.tracks[0])
+                    first_loaded = True
+                    break
+            except Exception:
+                continue
+
+        if first_loaded and not player.current:
+            await player.play()
+        asyncio.create_task(self._broadcast_queue(player))
+
+        remaining = tracks_to_load[start_idx:]
+
+        async def _load_remaining_batch():
+            sem = asyncio.Semaphore(6)
+            async def _fetch_one(item):
+                async with sem:
+                    try:
+                        res = await self._ll_load_tracks(item["uri"])
+                        if res and hasattr(res, "tracks") and res.tracks:
+                            return res.tracks[0]
+                    except Exception:
+                        pass
+                    return None
+
+            loaded_tracks = await asyncio.gather(*(_fetch_one(item) for item in remaining))
+            for tr in loaded_tracks:
+                if tr is not None:
+                    player.add(user.id, tr)
+            if not player.current and player.queue:
+                await player.play()
+            await self._broadcast_queue(player)
+            await self._refresh_now_playing_embed(guild_id)
+
+        if remaining:
+            asyncio.create_task(_load_remaining_batch())
+        else:
+            asyncio.create_task(self._refresh_now_playing_embed(guild_id))
+
+        total_expected = len(tracks_to_load)
+        shuffle_tag = " (en aleatorio 🔀)" if shuffle else ""
+        voice_prefix = "🎙️ " if via_voice else ""
+        await self._send_discord_msg(
+            f"🌐 {voice_prefix}▶️ **{username or user.display_name}** cargó la playlist **{playlist_name}**{shuffle_tag} ({total_expected} canciones) desde CriZpy Media Player.",
+            guild_id,
+            source="web",
+        )
+        return {"loaded": total_expected, "playlist": playlist_name, "shuffle": shuffle}
+
+    async def _exec_seek(self, player, guild_id: int, username: str, pos_seconds: int, via_voice: bool = False):
+        if not player or not player.current:
+            raise HTTPException(400, "Nothing is playing")
+        dur_ms = int(player.current.length or 0)
+        target_ms = max(0, int(pos_seconds) * 1000)
+        if dur_ms > 0:
+            target_ms = min(dur_ms, target_ms)
+        await player.seek(target_ms)
+        prefix = "🌐 🎙️" if via_voice else "🌐"
+        self._schedule_debounced_notice(
+            guild_id,
+            "seek",
+            0.5 if via_voice else 2.0,
+            f"{prefix} ⏩ **{username}** saltó a `{_fmt_ms(target_ms)}` desde CriZpy Media Player.",
+            source="web",
+        )
+        return {"seeked_to": target_ms // 1000, "position_ms": target_ms}
+
+    async def _exec_toggle_auto_radio(self, player, guild_id: int, username: str, target_state: bool | None = None, via_voice: bool = False):
+        guild = self.bot.get_guild(guild_id)
+        if not guild:
+            raise HTTPException(400, "Servidor no encontrado")
+        current = await self.config.guild(guild).auto_radio()
+        new_val = (not current) if target_state is None else bool(target_state)
+        await self.config.guild(guild).auto_radio.set(new_val)
+        self._auto_radio_fails[guild_id] = 0
+        prefix = "🌐 🎙️" if via_voice else "🌐"
+        status_word = "activó" if new_val else "desactivó"
+        await self._send_discord_msg(
+            f"{prefix} 📻 **{username}** {status_word} Auto-Radio desde CriZpy Media Player.",
+            guild_id,
+            delete_after=10.0,
+            source="web",
+        )
+        if player:
+            asyncio.create_task(self._broadcast_state(player))
+            asyncio.create_task(self._refresh_now_playing_embed(guild_id))
+        else:
+            await self._broadcast({"type": "state_change", "data": {"auto_radio": new_val}}, guild_id=guild_id)
+        return {"auto_radio": new_val}
+
+    async def _exec_restore_queue(self, guild_id: int, voice_ch, requester_id: int, username: str):
+        guild = self.bot.get_guild(guild_id)
+        if not guild:
+            raise HTTPException(400, "Servidor no encontrado")
+        snap = await self.config.guild(guild).saved_queue()
+        if not snap or (not snap.get("current") and not snap.get("queue")):
+            raise HTTPException(404, "No hay cola guardada para restaurar")
+        player = await self._ensure_voice(guild_id, voice_ch)
+        items = []
+        if snap.get("current") and snap["current"].get("uri"):
+            items.append((snap["current"], int(snap.get("position_ms") or 0)))
+        for q_item in (snap.get("queue") or []):
+            if q_item and q_item.get("uri"):
+                items.append((q_item, 0))
+        if not items:
+            raise HTTPException(404, "La cola guardada no tiene enlaces válidos")
+
+        first_item, first_pos_ms = items[0]
+        started = False
+        try:
+            res = await self._ll_load_tracks(first_item["uri"])
+            if res and hasattr(res, "tracks") and res.tracks:
+                player.add(requester_id, res.tracks[0])
+                started = True
+        except Exception:
+            pass
+
+        if started and not player.current:
+            await player.play()
+            if first_pos_ms > 5000:
+                async def _late_seek():
+                    await asyncio.sleep(1.2)
+                    try:
+                        await player.seek(first_pos_ms)
+                    except Exception:
+                        pass
+                asyncio.create_task(_late_seek())
+
+        rest = items[1:]
+        async def _load_rest():
+            sem = asyncio.Semaphore(5)
+            async def _fetch(entry):
+                item, _ = entry
+                async with sem:
+                    try:
+                        r = await self._ll_load_tracks(item["uri"])
+                        if r and hasattr(r, "tracks") and r.tracks:
+                            return r.tracks[0]
+                    except Exception:
+                        pass
+                    return None
+            tracks = await asyncio.gather(*(_fetch(e) for e in rest))
+            for tr in tracks:
+                if tr is not None:
+                    player.add(requester_id, tr)
+            if not player.current and player.queue:
+                await player.play()
+            await self._broadcast_queue(player)
+            await self._refresh_now_playing_embed(guild_id)
+
+        if rest:
+            asyncio.create_task(_load_rest())
+        await self._broadcast_queue(player)
+        await self._send_discord_msg(
+            f"🔄 **{username}** restauró la última cola guardada ({len(items)} canciones).",
+            guild_id,
+            delete_after=15.0,
+            source="web",
+        )
+        return {"restored": len(items), "started": started}
 
     # -- Voice & Shared Action Helpers --
 
@@ -1224,6 +1764,91 @@ class WebController(commands.Cog):
             norm,
         ):
             return {"action": "clear_queue"}
+
+        # 1b. Now playing info
+        if re.search(
+            r"\b(?:que\s+(?:cancion|tema|musica|vaina)\s+(?:es\s+esta|esta\s+sonando|suena)|como\s+se\s+llama\s+(?:esta|este)\s+(?:cancion|tema)|quien\s+(?:puso|pidio)\s+(?:esta|esto|este)|cuanto\s+(?:falta|queda))\b",
+            norm,
+        ):
+            return {"action": "now_playing"}
+
+        # 1c. Auto-radio toggle
+        if re.search(r"\b(?:auto\s*radio|radio\s+(?:infinita|automatica)|modo\s+radio|cola\s+infinita)\b", norm):
+            target = None
+            if re.search(r"\b(?:activa|activar|prende|prender|pon|ponlo|ponla|enciende|on|si)\b", norm):
+                target = True
+            elif re.search(r"\b(?:desactiva|desactivar|apaga|apagar|quita|quitar|off|no)\b", norm):
+                target = False
+            return {"action": "auto_radio", "target_state": target}
+
+        # 1d. Volume presets (Gaming / Normal / Rumba)
+        if re.search(r"\bmodo\s+(?:gaming|juego|jugar|gamer|fondo)\b", norm):
+            return {"action": "volume", "value": 15, "preset": "Gaming"}
+        if re.search(r"\bmodo\s+(?:normal|chill|tranqui|relax)\b", norm):
+            return {"action": "volume", "value": 45, "preset": "Normal"}
+        if re.search(r"\bmodo\s+(?:rumba|fiesta|party|pega|duro)\b", norm):
+            return {"action": "volume", "value": 85, "preset": "Rumba"}
+
+        # 1e. Save current track to playlist / Favorites
+        m_save_pl = re.match(
+            r"^(?:guarda(?:me)?|agrega(?:me)?|a[nñ]ade(?:me)?|mete(?:me)?|salva(?:me)?)\s+(?:esta|este|el|la)(?:\s+(?:canci[oó]n|tema|rol[ao]|vaina))?(?:\s+(?:en|a)\s+(?:(?:mi|la)\s+)?(?:(?:playlist|lista)(?:\s+de)?\s+)?(.+))?$",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if m_save_pl or re.match(r"^(?:me\s+gusta\s+esta(?:\s+cancion)?|marcala?\s+como\s+favorit[ao]|a\s+favoritos|favorito)$", norm):
+            raw_pl_target = m_save_pl.group(1).strip(" .,!?") if (m_save_pl and m_save_pl.group(1)) else ""
+            raw_pl_target = re.sub(r"^(?:mi\s+|la\s+)?(?:playlist|lista)(?:\s+de)?\s+", "", raw_pl_target, flags=re.IGNORECASE).strip(" .,!?")
+            if not raw_pl_target or self._strip_accents(raw_pl_target).lower() in ("favorito", "favoritos", "mis favoritos"):
+                pl_target = "Favoritos"
+            else:
+                pl_target = raw_pl_target
+            return {"action": "save_current", "playlist_name": pl_target}
+
+        # 1f. Seek / skip intro / jump to timestamp
+        if re.search(r"\b(?:salta|saltate|brinca|brincate|pasa)\s+la\s+intro(?:duccion)?\b", norm):
+            return {"action": "seek_delta", "value": 25}
+
+        m_seek_delta = re.search(
+            r"\b(adelanta|avanza|brinca|corre|atrasa|retrocede|devuelve|devuelvela|echala\s+patras)\s+(?:unos?\s+|como\s+)?(\d{1,3}|un|una|medio|diez|quince|veinte|treinta|cuarenta|cincuenta|sesenta)\s*(segundos?|seg|s|minutos?|min|m)\b",
+            norm,
+        )
+        if m_seek_delta:
+            verb, num_raw, unit = m_seek_delta.group(1), m_seek_delta.group(2), m_seek_delta.group(3)
+            num_map = {"un": 1, "una": 1, "medio": 0.5, "diez": 10, "quince": 15, "veinte": 20, "treinta": 30, "cuarenta": 40, "cincuenta": 50, "sesenta": 60}
+            amt = float(num_map[num_raw]) if num_raw in num_map else float(num_raw)
+            secs = int(round(amt * 60)) if unit.startswith("m") else int(round(amt))
+            if verb.startswith(("atrasa", "retrocede", "devuelve", "echala")):
+                secs = -secs
+            return {"action": "seek_delta", "value": secs}
+
+        m_seek_abs = re.search(
+            r"\b(?:pon(?:la|lo)?|ve|anda|salta|lleva(?:la)?)\s+(?:en|al?|a)\s+(?:el\s+)?(?:minuto\s+(\d{1,2})(?:(?:\s*[:y]\s*|\s+)(\d{1,2}))?|segundo\s+(\d{1,4})|(\d{1,2}):(\d{2}))\b",
+            norm,
+        )
+        if m_seek_abs:
+            if m_seek_abs.group(1) is not None:
+                total_s = int(m_seek_abs.group(1)) * 60 + int(m_seek_abs.group(2) or 0)
+            elif m_seek_abs.group(3) is not None:
+                total_s = int(m_seek_abs.group(3))
+            else:
+                total_s = int(m_seek_abs.group(4)) * 60 + int(m_seek_abs.group(5))
+            return {"action": "seek", "value": total_s}
+
+        # 1g. Play saved playlist
+        m_play_pl = re.match(
+            r"^(?:pon(?:me|le)?|reproduce|carga(?:me)?|l[aá]nzate|t[ií]rate|z[uú]mbate|m[eé]te(?:me)?|su[eé]na(?:me)?|dale\s+con)\s+(?:mi\s+|la\s+|el\s+)?(?:playlist|lista)(?:\s+de)?\s+(.+)$",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if m_play_pl:
+            raw_pl = m_play_pl.group(1).strip(" .,!?")
+            shuf = bool(re.search(r"\b(?:aleatorio|shuffle|random|mezclad[oa])\b", self._strip_accents(raw_pl).lower()))
+            clean_pl = re.sub(r"\s+(?:en\s+aleatorio|aleatorio|shuffle|random|en\s+random|mezclad[oa])$", "", raw_pl, flags=re.IGNORECASE).strip(" .,!?")
+            if clean_pl:
+                return {"action": "play_playlist", "playlist_name": clean_pl, "shuffle": shuf}
+        if re.match(r"^(?:pon(?:me)?|reproduce|carga(?:me)?|su[eé]na(?:me)?)\s+(?:mis\s+)?favoritos(?:\s+en\s+(?:aleatorio|shuffle|random))?$", norm):
+            shuf = bool(re.search(r"\b(?:aleatorio|shuffle|random)\b", norm))
+            return {"action": "play_playlist", "playlist_name": "Favoritos", "shuffle": shuf}
 
         # Check explicit play commands that might contain words like "vete", "fuera", "para", "dale"
         play_verb_re = (
@@ -1471,10 +2096,16 @@ class WebController(commands.Cog):
             "El usuario habla espanol venezolano informal, modismos, jerga y groserias (ej. coño, verga, vaina, mierda, chamo, marico, mi rey, convive, naguara, burda); "
             "ignora los insultos/relleno y extrae la intencion real. "
             "Convierte la frase a JSON estricto con campos: "
-            "action (uno de: play, pause, resume, skip, prev, stop, volume, volume_delta, shuffle, repeat, clear_queue, join, disconnect, unknown), "
-            "query (string para play), value (entero para volume 0-150 o volume_delta: +-8 si dice un pelo/un tin/poquito, +-15 normal, +-25 si dice burda/bastante/duro), play_next (boolean), target_state (boolean o null para shuffle/repeat). "
+            "action (uno de: play, play_playlist, save_current, now_playing, seek, seek_delta, auto_radio, pause, resume, skip, prev, stop, volume, volume_delta, shuffle, repeat, clear_queue, join, disconnect, unknown), "
+            "query (string para play), playlist_name (string para play_playlist o save_current), value (entero para volume 0-150, volume_delta: +-8/+-15/+-25, o seek/seek_delta en segundos), play_next (boolean), shuffle (boolean para play_playlist), target_state (boolean o null para shuffle/repeat/auto_radio). "
             "Ejemplos: "
             "'lanzate/zumbate/metele un vallenato' -> {\"action\":\"play\",\"query\":\"un vallenato\",\"play_next\":false}, "
+            "'pon mi playlist de salsa en aleatorio' -> {\"action\":\"play_playlist\",\"playlist_name\":\"salsa\",\"shuffle\":true}, "
+            "'guarda esta cancion en rock' -> {\"action\":\"save_current\",\"playlist_name\":\"rock\"}, "
+            "'adelanta 30 segundos' -> {\"action\":\"seek_delta\",\"value\":30}, "
+            "'ponla en el minuto dos' -> {\"action\":\"seek\",\"value\":120}, "
+            "'activa la radio infinita' -> {\"action\":\"auto_radio\",\"target_state\":true}, "
+            "'que cancion es esta' -> {\"action\":\"now_playing\"}, "
             "'vente pa aca / metete en la llamada / caite' -> {\"action\":\"join\"}, "
             "'salte de esta mierda / se fue la luz / chao pescao' -> {\"action\":\"disconnect\"}, "
             "'pasala / quita esa vaina / botala / que ladilla' -> {\"action\":\"skip\"}, "
@@ -1914,11 +2545,16 @@ class WebController(commands.Cog):
             guild_id, _ = self._get_target_guild_and_channel(x_session_token)
             guild = self.bot.get_guild(guild_id) if guild_id else None
             player = self._player(guild_id) if guild_id else None
+            auto_radio = await self.config.guild(guild).auto_radio() if guild else False
+            saved_q = await self.config.guild(guild).saved_queue() if guild else None
+            has_saved_queue = bool(saved_q and (saved_q.get("current") or saved_q.get("queue")))
             return {
                 "status": "ok",
                 "bot_name": str(self.bot.user),
                 "guild_name": guild.name if guild else None,
                 "connected": (player.channel is not None) if player else False,
+                "auto_radio": bool(auto_radio),
+                "has_saved_queue": has_saved_queue,
             }
 
         # â”€â”€ Now Playing â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -1935,6 +2571,9 @@ class WebController(commands.Cog):
             audio_cog = self.bot.get_cog("Audio")
             repeat = await audio_cog.config.guild(player.guild).repeat() if audio_cog else False
             shuffle = await audio_cog.config.guild(player.guild).shuffle() if audio_cog else False
+            auto_radio = await self.config.guild(player.guild).auto_radio()
+            saved_q = await self.config.guild(player.guild).saved_queue()
+            has_saved_queue = bool(saved_q and (saved_q.get("current") or saved_q.get("queue")))
             return {
                 "playing": True,
                 **_track_dict(t),
@@ -1943,6 +2582,8 @@ class WebController(commands.Cog):
                 "volume": player.volume,
                 "repeat": repeat,
                 "shuffle": shuffle,
+                "auto_radio": bool(auto_radio),
+                "has_saved_queue": has_saved_queue,
             }
 
         # â”€â”€ Queue â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -2215,86 +2856,39 @@ class WebController(commands.Cog):
                 pls[new_name] = pls.pop(old_name)
             return {"renamed": new_name}
 
-        @app.post("/api/playlists/load")
-        async def load_playlist(req: LoadPlaylistRequest, x_api_key: str = Header(...), x_session_token: str = Header(None)):
-            import random
+        @app.post("/api/playlists/save_current")
+        async def save_current_to_playlist(req: SaveCurrentToPlaylistRequest, x_api_key: str = Header(...), x_session_token: str = Header(None)):
             await self._verify_key(x_api_key)
             user = await self._get_discord_user(x_session_token)
             if not user:
                 raise HTTPException(401, "Login requerido")
-            
+            guild_id, _ = self._get_target_guild_and_channel(x_session_token)
+            player = self._player(guild_id) if guild_id else None
+            return await self._exec_save_current_to_playlist(
+                user,
+                guild_id,
+                player,
+                playlist_name=req.playlist_name or "Favoritos",
+            )
+
+        @app.post("/api/playlists/load")
+        async def load_playlist(req: LoadPlaylistRequest, x_api_key: str = Header(...), x_session_token: str = Header(None)):
+            await self._verify_key(x_api_key)
+            user = await self._get_discord_user(x_session_token)
+            if not user:
+                raise HTTPException(401, "Login requerido")
             guild_id, voice_ch = self._get_target_guild_and_channel(x_session_token)
             if not guild_id:
                 raise HTTPException(400, "No estás en un canal de voz")
-            
-            playlists = await self.config.user(user).playlists()
-            if req.playlist_name not in playlists:
-                raise HTTPException(404, "Playlist no encontrada")
-                
-            player = await self._ensure_voice(guild_id, voice_ch)
-            tracks_to_load = list(playlists[req.playlist_name])
-            if not tracks_to_load:
-                return {"loaded": 0, "playlist": req.playlist_name}
-
-            if req.shuffle:
-                random.shuffle(tracks_to_load)
-
-            # 1. Load first valid track immediately so playback starts in <1s
-            first_loaded = False
-            start_idx = 0
-            for idx, t in enumerate(tracks_to_load):
-                start_idx = idx + 1
-                try:
-                    result = await self._ll_load_tracks(t["uri"])
-                    if result and hasattr(result, "tracks") and result.tracks:
-                        player.add(user.id, result.tracks[0])
-                        first_loaded = True
-                        break
-                except Exception:
-                    continue
-
-            if first_loaded and not player.current:
-                await player.play()
-            asyncio.create_task(self._broadcast_queue(player))
-
-            remaining = tracks_to_load[start_idx:]
-
-            async def _load_remaining_batch():
-                sem = asyncio.Semaphore(6)
-                async def _fetch_one(item):
-                    async with sem:
-                        try:
-                            res = await self._ll_load_tracks(item["uri"])
-                            if res and hasattr(res, "tracks") and res.tracks:
-                                return res.tracks[0]
-                        except Exception:
-                            pass
-                        return None
-
-                loaded_tracks = await asyncio.gather(*(_fetch_one(item) for item in remaining))
-                for tr in loaded_tracks:
-                    if tr is not None:
-                        player.add(user.id, tr)
-                if not player.current and player.queue:
-                    await player.play()
-                await self._broadcast_queue(player)
-                await self._refresh_now_playing_embed(guild_id)
-
-            if remaining:
-                asyncio.create_task(_load_remaining_batch())
-            else:
-                asyncio.create_task(self._refresh_now_playing_embed(guild_id))
-
-            total_expected = len(tracks_to_load)
             username = self._get_user_name(x_session_token, guild_id)
-            shuffle_tag = " (en aleatorio 🔀)" if req.shuffle else ""
-            await self._send_discord_msg(
-                f"🌐 ▶️ **{username}** cargó la playlist **{req.playlist_name}**{shuffle_tag} ({total_expected} canciones) desde CriZpy Media Player.",
+            return await self._exec_load_playlist(
+                user,
                 guild_id,
-                source="web",
+                voice_ch,
+                req.playlist_name,
+                shuffle=req.shuffle,
+                username=username,
             )
-            
-            return {"loaded": total_expected, "playlist": req.playlist_name, "shuffle": req.shuffle}
 
         @app.delete("/api/playlists/{name}")
         async def delete_playlist(name: str, x_api_key: str = Header(...), x_session_token: str = Header(None)):
@@ -2376,6 +2970,30 @@ class WebController(commands.Cog):
                 raise HTTPException(400, "No player")
             username = self._get_user_name(x_session_token, guild_id)
             return await self._exec_clear_queue(player, guild_id, username)
+
+        @app.post("/api/queue/restore")
+        async def restore_queue(x_api_key: str = Header(...), x_session_token: str = Header(None)):
+            await self._verify_key(x_api_key)
+            guild_id, voice_ch = self._get_target_guild_and_channel(x_session_token)
+            if not guild_id or not voice_ch:
+                raise HTTPException(400, "Únete a un canal de voz primero")
+            player = self._player(guild_id)
+            await self._verify_user_in_bot_channel(x_session_token, guild_id, voice_ch, player)
+            user = await self._get_discord_user(x_session_token)
+            req_id = user.id if user else self.bot.user.id
+            username = self._get_user_name(x_session_token, guild_id)
+            return await self._exec_restore_queue(guild_id, voice_ch, req_id, username)
+
+        @app.post("/api/auto_radio")
+        async def toggle_auto_radio(req: AutoRadioRequest, x_api_key: str = Header(...), x_session_token: str = Header(None)):
+            await self._verify_key(x_api_key)
+            guild_id, voice_ch = self._get_target_guild_and_channel(x_session_token)
+            if not guild_id:
+                raise HTTPException(400, "Servidor no encontrado")
+            player = self._player(guild_id)
+            await self._verify_user_in_bot_channel(x_session_token, guild_id, voice_ch, player)
+            username = self._get_user_name(x_session_token, guild_id)
+            return await self._exec_toggle_auto_radio(player, guild_id, username, target_state=req.enabled)
 
         # -- Play --
         @app.post("/api/play")
@@ -2642,6 +3260,51 @@ class WebController(commands.Cog):
             if action != "unknown":
                 await self._verify_user_in_bot_channel(x_session_token, guild_id, voice_ch, player)
 
+            if action == "now_playing":
+                if not player or not player.current:
+                    return {"ok": True, "transcript": transcript, "action": "now_playing", "message": "No hay nada sonando ahora mismo"}
+                t = player.current
+                rem_ms = max(0, int(t.length or 0) - int(player.position or 0))
+                msg = f"🎶 Suena: {t.title} (queda {_fmt_ms(rem_ms)})"
+                return {"ok": True, "transcript": transcript, "action": "now_playing", "message": msg}
+            if action == "save_current":
+                user = await self._get_discord_user(x_session_token)
+                if not user:
+                    raise HTTPException(401, "Login requerido")
+                pl_req = intent.get("playlist_name") or "Favoritos"
+                res = await self._exec_save_current_to_playlist(user, guild_id, player, playlist_name=pl_req, via_voice=True)
+                msg = (
+                    f"💛 Ya estaba en {res['playlist']}"
+                    if res.get("already_saved")
+                    else f"❤️ Guardada en {res['playlist']}: {res['title']}"
+                )
+                return {"ok": True, "transcript": transcript, "action": "save_current", "message": msg, "result": res}
+            if action == "play_playlist":
+                user = await self._get_discord_user(x_session_token)
+                if not user:
+                    raise HTTPException(401, "Login requerido")
+                playlists = await self.config.user(user).playlists()
+                spoken = intent.get("playlist_name") or intent.get("query") or ""
+                matched = self._find_best_playlist_name(playlists, spoken)
+                if not matched:
+                    return {"ok": False, "transcript": transcript, "action": "play_playlist", "message": f"No encontré playlist parecida a \"{spoken}\""}
+                shuf = bool(intent.get("shuffle"))
+                res = await self._exec_load_playlist(user, guild_id, voice_ch, matched, shuffle=shuf, username=username, via_voice=True)
+                shuf_txt = " (aleatorio)" if shuf else ""
+                return {"ok": True, "transcript": transcript, "action": "play_playlist", "message": f"📋 Playlist {matched}{shuf_txt} ({res['loaded']})", "result": res}
+            if action in ("seek", "seek_delta"):
+                if not player or not player.current:
+                    return {"ok": False, "transcript": transcript, "action": action, "message": "No hay nada sonando"}
+                try:
+                    val = int(intent.get("value", 0))
+                except (TypeError, ValueError):
+                    val = 0
+                target_s = (int(player.position or 0) // 1000) + val if action == "seek_delta" else val
+                res = await self._exec_seek(player, guild_id, username, target_s, via_voice=True)
+                return {"ok": True, "transcript": transcript, "action": action, "message": f"⏩ Saltado a {_fmt_ms(res['position_ms'])}"}
+            if action == "auto_radio":
+                res = await self._exec_toggle_auto_radio(player, guild_id, username, target_state=intent.get("target_state"), via_voice=True)
+                return {"ok": True, "transcript": transcript, "action": "auto_radio", "message": f"📻 Auto-Radio: {'ON' if res['auto_radio'] else 'OFF'}"}
             if action == "play" and intent.get("query"):
                 res = await self._exec_play(
                     guild_id,
@@ -2687,7 +3350,8 @@ class WebController(commands.Cog):
                         base = player.volume if player else 30
                     value = int(base) + value
                 res = await self._exec_volume(player, guild_id, username, value, via_voice=True)
-                return {"ok": True, "transcript": transcript, "action": "volume", "message": f"🔊 Volumen al {res['volume']}%", "volume": res["volume"]}
+                preset_label = f" (Modo {intent['preset']})" if intent.get("preset") else ""
+                return {"ok": True, "transcript": transcript, "action": "volume", "message": f"🔊 Volumen al {res['volume']}%{preset_label}", "volume": res["volume"]}
             if action in ("shuffle", "repeat"):
                 res = await self._exec_audio_flag(player, guild_id, username, action, target_state=intent.get("target_state"), via_voice=True)
                 icon = "🔀" if action == "shuffle" else "🔁"
@@ -2743,6 +3407,14 @@ class WebController(commands.Cog):
 
     async def cog_unload(self):
         self._running = False
+        for t in self._snapshot_tasks.values():
+            t.cancel()
+        self._snapshot_tasks.clear()
+        for player in lavalink.active_players():
+            try:
+                await self._save_queue_snapshot(player.guild.id)
+            except Exception:
+                pass
         for g_id in list(self.last_np_msgs.keys()):
             await self._clear_now_playing_buttons(g_id)
         lavalink.unregister_event_listener(self._ll_event)
@@ -2796,6 +3468,46 @@ class WebController(commands.Cog):
                 f"💬 {ctx.author.display_name} ejecutó comando en Discord: {raw_content[:120]}",
                 source="discord"
             ))
+
+    def _get_public_player_url(self, redirect_uri: str) -> str:
+        url = (redirect_uri or "").strip()
+        if url.endswith("/callback"):
+            return url[:-len("/callback")]
+        return url or "http://localhost:5173"
+
+    @commands.command(name="radio", aliases=["player", "web"])
+    async def radio_link_cmd(self, ctx):
+        """Muestra el enlace directo a CriZpy Media Player y el estado actual."""
+        base_url = self._get_public_player_url(await self.config.redirect_uri())
+        player = self._player(ctx.guild.id) if ctx.guild else None
+        embed = discord.Embed(
+            title="📻 CriZpy Media Player",
+            description=f"Controla la música desde la web (con comandos de voz, playlists y temas XP):\n**{base_url}**",
+            color=discord.Color.blue(),
+        )
+        if player and player.current:
+            status = "⏸️ En pausa" if player.paused else "▶️ Sonando"
+            embed.add_field(name=status, value=f"**{player.current.title}** (`{_fmt_ms(player.current.length)}`)", inline=False)
+            if player.queue:
+                embed.add_field(name="Cola", value=f"{len(player.queue)} canciones en espera", inline=True)
+        await ctx.send(embed=embed)
+
+    @wc_group.command(name="link")
+    async def wc_link(self, ctx):
+        """Muestra el enlace público del reproductor web."""
+        await self.radio_link_cmd(ctx)
+
+    @wc_group.command(name="recover")
+    @commands.guild_only()
+    async def wc_recover(self, ctx):
+        """Restaura la última cola guardada antes del reinicio."""
+        if not ctx.author.voice or not ctx.author.voice.channel:
+            return await ctx.send("❌ Únete primero a un canal de voz para restaurar la cola.")
+        try:
+            res = await self._exec_restore_queue(ctx.guild.id, ctx.author.voice.channel, ctx.author.id, ctx.author.display_name)
+            await ctx.send(f"🔄 Cola restaurada ({res['restored']} canciones).")
+        except HTTPException as e:
+            await ctx.send(f"⚠️ {e.detail}")
 
     @commands.command(name="setchannel")
     @commands.guild_only()
