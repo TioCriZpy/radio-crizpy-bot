@@ -1301,7 +1301,7 @@ class WebController(commands.Cog):
             r"live\s+at|live\s+from|live\s+in|live\s+on|live\s+tour|world\s+tour|presentacion|show\s+en\s+vivo|"
             r"sesion\s+en\s+vivo|acustico\s+en\s+vivo|fancam|fan\s+cam|karaoke|instrumental|reaction|reaccion|"
             r"slowed|sped\s+up|nightcore|8d\s+audio|full\s+album|album\s+completo|enganchado|megamix|"
-            r"horas?\s+de\s+musica|1\s*hour|2\s*hours?)\b",
+            r"horas?\s+de\s+musica|1\s*hour|2\s*hours?|cover|parodia|meme|plantilla|sound\s*effect)\b",
             t,
         ):
             return True
@@ -1351,6 +1351,42 @@ class WebController(commands.Cog):
                     return True
         return False
 
+    async def _suggest_same_genre_songs_llm(self, groq_key: str, artist: str, title: str, recent_titles: list[str]) -> list[str]:
+        avoid = ", ".join(recent_titles[:15])
+        prompt = (
+            "Eres un DJ experto. Recomienda 5 canciones de estudio reales (NO en vivo, NO conciertos, NO covers, NO memes) "
+            "priorizando primero OTRAS canciones del MISMO artista; si el artista tiene pocas canciones, usa artistas del MISMO genero y epoca. "
+            f"Cancion base: '{title}' de '{artist or 'desconocido'}'. "
+            f"Evita estas canciones recientes: {avoid}. "
+            'Responde SOLO JSON valido: {"songs": ["Artista - Cancion", ...]}'
+        )
+        payload = {
+            "model": "openai/gpt-oss-20b",
+            "temperature": 0.6,
+            "max_completion_tokens": 260,
+            "reasoning_effort": "low",
+            "response_format": {"type": "json_object"},
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        headers = {"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"}
+        timeout = aiohttp.ClientTimeout(total=10)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    json=payload,
+                    headers=headers,
+                ) as resp:
+                    if resp.status != 200:
+                        return []
+                    data = await resp.json()
+                    parsed = json.loads(data["choices"][0]["message"]["content"])
+                    songs = parsed.get("songs") if isinstance(parsed, dict) else []
+                    return [str(s).strip() for s in songs if isinstance(s, str) and s.strip()][:5]
+        except Exception as e:
+            log.debug(f"Auto-Radio LLM suggestion failed: {e}")
+            return []
+
     async def _maybe_auto_radio(self, player, guild_id: int):
         import random
         if guild_id in self._auto_radio_busy:
@@ -1377,52 +1413,101 @@ class WebController(commands.Cog):
                 recent_uris.add(seed_track["uri"])
 
             artist = self._clean_artist_name(seed_track.get("author", ""), seed_track.get("title", ""))
+            seed_title = (seed_track.get("title") or "").strip()
             recent_norm_titles = []
             for item in [seed_track] + list(hist[:30]):
                 norm_t = self._normalize_song_title(item.get("title", ""), artist)
                 if norm_t and norm_t not in recent_norm_titles:
                     recent_norm_titles.append(norm_t)
 
-            queries = []
-            if artist:
-                queries.append(f"ytsearch:{artist} exitos")
-                queries.append(f"ytsearch:{artist} canciones")
-                queries.append(f"ytsearch:{artist}")
-            else:
-                raw_t = (seed_track.get("title") or "").strip()
-                if raw_t:
-                    queries.append(f"ytsearch:{raw_t} mix")
+            def _is_valid_candidate(t, seen_norms):
+                if not t or not t.uri or t.uri in recent_uris:
+                    return False
+                dur_ms = int(t.length or 0)
+                if dur_ms < 60 * 1000 or dur_ms > 8 * 60 * 1000:
+                    return False
+                if self._is_live_or_unwanted(t.title):
+                    return False
+                if self._is_same_song(t.title, recent_norm_titles, artist):
+                    return False
+                c_norm = self._normalize_song_title(t.title, artist)
+                if not c_norm or c_norm in seen_norms:
+                    return False
+                return True
 
-            strict_candidates = []
-            loose_candidates = []
             seen_candidate_norms = set()
+            same_artist_pool = []
+            same_genre_pool = []
 
-            for q in queries:
-                result = await self._ll_load_tracks(q)
-                tracks = result.tracks if result and hasattr(result, "tracks") else []
-                for t in tracks[:25]:
-                    if not t.uri or t.uri in recent_uris:
-                        continue
-                    dur_ms = int(t.length or 0)
-                    if dur_ms < 60 * 1000 or dur_ms > 8 * 60 * 1000:
-                        continue
-                    if self._is_live_or_unwanted(t.title):
-                        continue
-                    if self._is_same_song(t.title, recent_norm_titles, artist):
-                        continue
-                    c_norm = self._normalize_song_title(t.title, artist)
-                    if c_norm in seen_candidate_norms:
-                        continue
-                    seen_candidate_norms.add(c_norm)
-                    if artist and self._matches_same_artist(getattr(t, "author", ""), t.title, artist):
-                        strict_candidates.append(t)
-                    else:
-                        loose_candidates.append(t)
-                if len(strict_candidates) >= 6:
-                    break
+            # Tier 1: YouTube official Radio Mix (list=RD{video_id}) -> curated same artist + same genre
+            seed_uri = seed_track.get("uri") or ""
+            m_vid = _YT_RE.search(seed_uri)
+            if m_vid:
+                vid = m_vid.group(1)
+                rd_url = f"https://www.youtube.com/watch?v={vid}&list=RD{vid}"
+                try:
+                    rd_res = await self._ll_load_tracks(rd_url)
+                    rd_tracks = rd_res.tracks if rd_res and hasattr(rd_res, "tracks") else []
+                    for t in rd_tracks[:25]:
+                        if not _is_valid_candidate(t, seen_candidate_norms):
+                            continue
+                        seen_candidate_norms.add(self._normalize_song_title(t.title, artist))
+                        if artist and self._matches_same_artist(getattr(t, "author", ""), t.title, artist):
+                            same_artist_pool.append(t)
+                        else:
+                            same_genre_pool.append(t)
+                except Exception as e:
+                    log.debug(f"Auto-Radio RD mix lookup failed for {vid}: {e}")
 
-            pool = strict_candidates[:6] if strict_candidates else loose_candidates[:4]
-            chosen = random.choice(pool) if pool else None
+            # Tier 2: Strict same-artist YouTube search (only when we need more same-artist tracks)
+            if artist and len(same_artist_pool) < 4:
+                for q in (f"ytsearch:{artist} exitos", f"ytsearch:{artist} canciones", f"ytsearch:{artist}"):
+                    try:
+                        result = await self._ll_load_tracks(q)
+                        tracks = result.tracks if result and hasattr(result, "tracks") else []
+                        for t in tracks[:25]:
+                            if not _is_valid_candidate(t, seen_candidate_norms):
+                                continue
+                            if not self._matches_same_artist(getattr(t, "author", ""), t.title, artist):
+                                continue
+                            seen_candidate_norms.add(self._normalize_song_title(t.title, artist))
+                            same_artist_pool.append(t)
+                        if len(same_artist_pool) >= 6:
+                            break
+                    except Exception:
+                        continue
+
+            chosen = None
+            pick_reason = ""
+            if same_artist_pool:
+                chosen = random.choice(same_artist_pool[:6])
+                pick_reason = "mismo artista"
+            elif same_genre_pool:
+                chosen = random.choice(same_genre_pool[:8])
+                pick_reason = "mismo género"
+            else:
+                # Tier 3: Groq LLM genre/artist recommendation fallback (never random unfiltered ytsearch)
+                groq_key = await self._get_groq_key()
+                if groq_key:
+                    suggestions = await self._suggest_same_genre_songs_llm(groq_key, artist, seed_title, recent_norm_titles)
+                    for sugg in suggestions:
+                        try:
+                            res = await self._ll_load_tracks(f"ytsearch:{sugg}")
+                            tracks = res.tracks if res and hasattr(res, "tracks") else []
+                            for t in tracks[:5]:
+                                if not _is_valid_candidate(t, seen_candidate_norms):
+                                    continue
+                                chosen = t
+                                pick_reason = (
+                                    "mismo artista"
+                                    if (artist and self._matches_same_artist(getattr(t, "author", ""), t.title, artist))
+                                    else "mismo género"
+                                )
+                                break
+                            if chosen:
+                                break
+                        except Exception:
+                            continue
 
             if not chosen or not await self.config.guild(guild).auto_radio() or player.queue or player.current:
                 if not chosen:
@@ -1436,13 +1521,14 @@ class WebController(commands.Cog):
             if not player.current:
                 await player.play()
             self._auto_radio_fails[guild_id] = 0
+            reason_tag = f" ({pick_reason})" if pick_reason else ""
             await self._send_discord_msg(
-                f"📻 Auto-Radio agregó: **{chosen.title}** (`{_fmt_ms(chosen.length)}`)",
+                f"📻 Auto-Radio{reason_tag} agregó: **{chosen.title}** (`{_fmt_ms(chosen.length)}`)",
                 guild_id,
                 delete_after=15.0,
                 source="bot",
             )
-            await self._send_toast(f"📻 Auto-Radio: {chosen.title}", guild_id)
+            await self._send_toast(f"📻 Auto-Radio{reason_tag}: {chosen.title}", guild_id)
             asyncio.create_task(self._broadcast_queue(player))
         except Exception as e:
             self._auto_radio_fails[guild_id] = self._auto_radio_fails.get(guild_id, 0) + 1
@@ -2047,7 +2133,65 @@ class WebController(commands.Cog):
 
         return None
 
-    async def _transcribe_groq(self, groq_key: str, audio_bytes: bytes, content_type: str) -> str:
+    @staticmethod
+    def _is_wake_phrase(text: str) -> tuple:
+        import unicodedata
+        from difflib import SequenceMatcher
+        raw = (text or "").strip().lower()
+        if not raw:
+            return False, ""
+        # Drop accents and punctuation
+        norm = "".join(
+            ch for ch in unicodedata.normalize("NFKD", raw)
+            if not unicodedata.combining(ch)
+        )
+        norm = re.sub(r"[^a-z0-9\s]", " ", norm)
+        norm = re.sub(r"\s+", " ", norm).strip()
+        if not norm:
+            return False, ""
+        # Reject common Whisper silence hallucinations
+        if any(bad in norm for bad in ("subtitulos", "amara", "suscribete", "gracias por ver", "musica")):
+            if "criz" not in norm and "crisp" not in norm:
+                return False, "hallucination"
+
+        wake_prefixes = {"ok", "okay", "okey", "oye", "hey", "ei", "eh", "oe", "oki"}
+        targets = ("crizpy", "crispi", "crispy", "krizpy", "krispi", "crizpi", "crespy", "crisby", "crispie")
+        strict_targets = ("crizpy", "crispi", "crispy", "krizpy", "krispi", "crizpi", "crespy")
+
+        try:
+            from rapidfuzz import fuzz
+            sim = lambda a, b: fuzz.ratio(a, b)
+        except Exception:
+            sim = lambda a, b: SequenceMatcher(None, a, b).ratio() * 100.0
+
+        # Direct compact check (handles "okcrizpy", "ok crispi", etc.)
+        compact = norm.replace(" ", "")
+        for p in ("okcrizpy", "okaycrizpy", "okeycrizpy", "okcrispi", "okaycrispi", "okcrispy", "okaycrispy", "oyecrizpy", "oyecrispi", "heycrizpy"):
+            if p in compact:
+                return True, p
+
+        tokens = norm.split()
+        # Check prefix + fuzzy target (e.g. "ok creepy", "okay crisp", "ok crizpi")
+        for i, tok in enumerate(tokens):
+            if tok in wake_prefixes and i + 1 < len(tokens):
+                nxt = tokens[i + 1]
+                nxt2 = (tokens[i + 1] + tokens[i + 2]) if i + 2 < len(tokens) else ""
+                for tgt in targets + ("creepy", "crispi", "cris"):
+                    if sim(nxt, tgt) >= 68:
+                        return True, f"{tok} {nxt}"
+                    if nxt2 and sim(nxt2, tgt) >= 72:
+                        return True, f"{tok} {nxt2}"
+
+        # Strong standalone match (handles clipped "ok" at start of ring buffer)
+        for tok in tokens:
+            if len(tok) >= 4:
+                for tgt in strict_targets:
+                    if sim(tok, tgt) >= 78:
+                        return True, tok
+
+        return False, ""
+
+    async def _transcribe_groq(self, groq_key: str, audio_bytes: bytes, content_type: str, prompt: str = None) -> str:
         ct = (content_type or "audio/webm").split(";")[0].strip().lower()
         ext_map = {
             "audio/ogg": "ogg",
@@ -2064,10 +2208,10 @@ class WebController(commands.Cog):
         form.add_field("file", audio_bytes, filename=f"command.{ext}", content_type=ct or "audio/webm")
         form.add_field("model", "whisper-large-v3-turbo")
         form.add_field("language", "es")
-        form.add_field(
-            "prompt",
-            "Ok CriZpy, Radio CriZpy, pon, lánzate, tírate, zúmbate, échame, métele, reproduce, salta, bótala, bríncala, pásala, qué ladilla, pausa, aguanta la pela, coge mínimo, frena, reanuda, dale plomo, échale bolas, para, corta eso, túmbala, únete, vente pa'cá, cáete, métete en la llamada, se fue la luz, fuera de aquí, chao pescao, sube burda, súbelo un pelo, bájale dos, a todo volumen, mutea, aleatorio, bucle, limpia la cola.",
+        default_prompt = (
+            "Ok CriZpy, Radio CriZpy, pon, lánzate, tírate, zúmbate, échame, métele, reproduce, salta, bótala, bríncala, pásala, qué ladilla, pausa, aguanta la pela, coge mínimo, frena, reanuda, dale plomo, échale bolas, para, corta eso, túmbala, únete, vente pa'cá, cáete, métete en la llamada, se fue la luz, fuera de aquí, chao pescao, sube burda, súbelo un pelo, bájale dos, a todo volumen, mutea, aleatorio, bucle, limpia la cola."
         )
+        form.add_field("prompt", prompt if prompt is not None else default_prompt)
         form.add_field("response_format", "json")
         form.add_field("temperature", "0")
 
@@ -3364,6 +3508,32 @@ class WebController(commands.Cog):
                 return {"ok": True, "transcript": transcript, "action": "disconnect", "message": "🔌 Fino, me abro"}
 
             return {"ok": False, "transcript": transcript, "action": "unknown", "message": f"No entendí: \"{transcript}\""}
+
+        # -- Wake Word Verification (Groq Whisper hybrid guard) --
+        @app.post("/api/wake_verify")
+        async def wake_verify(request: Request, x_api_key: str = Header(...), x_session_token: str = Header(None)):
+            await self._verify_key(x_api_key)
+            self._get_target_guild_and_channel(x_session_token)
+
+            groq_key = await self._get_groq_key()
+            if not groq_key:
+                raise HTTPException(503, "Groq API Key no configurada")
+
+            audio_bytes = await request.body()
+            if len(audio_bytes) < 400:
+                return {"verified": False, "transcript": "", "matched": "too_short"}
+            if len(audio_bytes) > 1024 * 1024:
+                raise HTTPException(413, "Audio demasiado grande")
+
+            transcript = await self._transcribe_groq(
+                groq_key,
+                audio_bytes,
+                request.headers.get("content-type", "audio/wav"),
+                prompt="Ok CriZpy, okay crispi, okey crispy, oye crizpy.",
+            )
+            verified, matched = self._is_wake_phrase(transcript)
+            log.info("Wake verify transcript=%r verified=%s matched=%s", transcript, verified, matched)
+            return {"verified": verified, "transcript": transcript, "matched": matched}
 
         # â”€â”€ WebSocket â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         @app.websocket("/ws")
